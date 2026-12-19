@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 description = "Standalone RTX 5090 (sm_120a) NVFP4 + DFlash-2 / DSpark speculative decoding engine for Meta Muse-Glimmer-1.5-30B-NVFP4"
 license = "MIT"
+repository = "https://github.com/surya501/muse-glimmer-5090"
+readme = "README.md"
 
 [[bin]]
 name = "muse-glimmer-5090"
