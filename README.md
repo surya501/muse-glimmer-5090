@@ -85,7 +85,7 @@ cargo build --release --locked
 
 ### 5. OpenAI-Compatible HTTP & SSE Server (`serve`)
 
-Starts a multi-user OpenAI-compatible server (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/health`, Prometheus `/metrics`) with chunked SSE streaming (`stream: true`) and live DSpark slot recycling across `B` concurrent streams (defaults to `B = 8, K = 16, T = 64` for interactive ~227 tok/s/stream; pass `-b 1 -k 16 -t 0` for single-stream queued mode):
+Starts a multi-user OpenAI-compatible server (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/health`, Prometheus `/metrics`) with chunked SSE streaming (`stream: true`), thinking levels (`"reasoning_effort": "none" | "low" | "medium" | "high" | "xhigh"` streamed via `reasoning_content`), and live DSpark slot recycling across `B` concurrent streams (defaults to `B = 8, K = 16, T = 64` for interactive ~227 tok/s/stream; pass `-b 1 -k 16 -t 0` for single-stream queued mode):
 
 ```bash
 ./target/release/muse-glimmer-5090 serve \

@@ -62,6 +62,8 @@ struct ChatCompletionRequest {
     stream: bool,
     #[serde(default)]
     stop: Option<StopParam>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -91,6 +93,7 @@ struct OpenAiErrorDetail {
 
 enum TokenEvent {
     Delta(String),
+    ReasoningDelta(String),
     Finished {
         finish_reason: &'static str,
         prompt_tokens: usize,
@@ -103,6 +106,7 @@ struct PendingRequest {
     prompt_ids: Vec<i32>,
     max_tokens: usize,
     stops: Vec<String>,
+    parse_thinking: bool,
     arrived_at: Instant,
     tx: mpsc::Sender<TokenEvent>,
 }
@@ -111,7 +115,9 @@ struct ActiveSlot {
     prompt_tokens: usize,
     emitted_u32: Vec<u32>,
     prev_text: String,
+    prev_reasoning: String,
     stops: Vec<String>,
+    parse_thinking: bool,
     tx: mpsc::Sender<TokenEvent>,
 }
 
@@ -226,12 +232,121 @@ impl ServerMetrics {
     }
 }
 
+/// Trim any incomplete trailing `<|...` special-token fragment so control tags never flash in SSE.
+fn trim_trailing_partial_tag(s: &str) -> &str {
+    if let Some(pos) = s.rfind("<|") {
+        if !s[pos..].contains("|>") {
+            return &s[..pos];
+        }
+    }
+    if s.ends_with('<') {
+        return &s[..s.len() - 1];
+    }
+    s
+}
+
+/// Parse Muse-Glimmer channel-tagged output (`to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...`)
+/// into `(reasoning_so_far, content_so_far)`.
+fn split_thinking_channels(raw: &str) -> (String, String) {
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut rest = raw;
+
+    loop {
+        // Strip leading control prefixes if present
+        let trimmed = rest.trim_start_matches(|c: char| c == '\n' || c == '\r' || c == ' ');
+        if let Some(after) = trimmed.strip_prefix("<|start|>assistant") {
+            rest = after;
+            continue;
+        }
+        if let Some(after) = trimmed.strip_prefix("<|eom|>") {
+            rest = after;
+            continue;
+        }
+        if let Some(after) = trimmed.strip_prefix("<|eot|>") {
+            rest = after;
+            continue;
+        }
+        if let Some(after) = trimmed.strip_prefix("<|end_of_text|>") {
+            rest = after;
+            continue;
+        }
+
+        // Look for `to=<recipient><|message|>` header
+        if let Some(msg_idx) = trimmed.find("<|message|>") {
+            let header = trimmed[..msg_idx].trim();
+            let body_start = &trimmed[msg_idx + "<|message|>".len()..];
+            let end_idx = body_start
+                .find("<|eom|>")
+                .or_else(|| body_start.find("<|eot|>"))
+                .or_else(|| body_start.find("<|end_of_text|>"));
+            let (segment, next) = match end_idx {
+                Some(idx) => (&body_start[..idx], &body_start[idx..]),
+                None => (trim_trailing_partial_tag(body_start), ""),
+            };
+            if header.contains("to=self") {
+                reasoning.push_str(segment);
+            } else {
+                content.push_str(segment);
+            }
+            if next.is_empty() {
+                break;
+            }
+            rest = next;
+        } else {
+            // Still receiving the channel header (e.g. ` to=self`); hold until `<|message|>` arrives.
+            break;
+        }
+    }
+
+    (reasoning, content)
+}
+
 impl ActiveSlot {
     fn push_token(&mut self, tok: i32, eos_ids: &[i32], tokenizer: &Tokenizer) -> bool {
         if eos_ids.contains(&tok) {
             return true;
         }
         self.emitted_u32.push(tok as u32);
+        if self.parse_thinking {
+            if let Ok(raw) = tokenizer.decode(&self.emitted_u32, false) {
+                if raw.ends_with('\u{FFFD}') {
+                    return true;
+                }
+                let (reasoning, content) = split_thinking_channels(&raw);
+                if reasoning.len() > self.prev_reasoning.len()
+                    && reasoning.starts_with(&self.prev_reasoning)
+                {
+                    let delta = reasoning[self.prev_reasoning.len()..].to_string();
+                    self.prev_reasoning = reasoning;
+                    if self.tx.send(TokenEvent::ReasoningDelta(delta)).is_err() {
+                        return false;
+                    }
+                }
+                for stop in &self.stops {
+                    if let Some(pos) = content.find(stop.as_str()) {
+                        let clean = &content[..pos];
+                        if clean.len() > self.prev_text.len()
+                            && clean.starts_with(&self.prev_text)
+                        {
+                            let delta = clean[self.prev_text.len()..].to_string();
+                            self.prev_text = clean.to_string();
+                            let _ = self.tx.send(TokenEvent::Delta(delta));
+                        }
+                        return false;
+                    }
+                }
+                if content.len() > self.prev_text.len() && content.starts_with(&self.prev_text) {
+                    let delta = content[self.prev_text.len()..].to_string();
+                    self.prev_text = content;
+                    if self.tx.send(TokenEvent::Delta(delta)).is_err() {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
         if let Ok(full) = tokenizer.decode(&self.emitted_u32, true) {
             if full.ends_with('\u{FFFD}') {
                 return true;
@@ -364,9 +479,86 @@ fn esc_special(s: &str) -> String {
     s.replace("<|", "< |")
 }
 
+fn parse_reasoning_effort(val: Option<&str>) -> std::result::Result<Option<u32>, String> {
+    match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("none") | Some("off") => Ok(None),
+        Some("low") => Ok(Some(8)),
+        Some("medium") => Ok(Some(32)),
+        Some("high") => Ok(Some(256)),
+        Some("xhigh") => Ok(Some(512)),
+        Some(other) => Err(format!(
+            "Unsupported reasoning_effort '{}'. Expected one of: none, low, medium, high, xhigh.",
+            other
+        )),
+    }
+}
+
 /// Format OpenAI `messages[]` using Muse-Glimmer's native turn markers.
-fn format_chat_prompt(messages: &[ChatMessage]) -> String {
+/// When `reasoning_strength` is `Some(8|32|256|512)`, injects Meta's reasoning strength &
+/// recipient rules and opens `<|start|>assistant` so the model emits `to=self` then `to=user`.
+fn format_chat_prompt(messages: &[ChatMessage], reasoning_strength: Option<u32>) -> String {
     let mut prompt = String::from("<|begin_of_text|>");
+
+    if let Some(strength) = reasoning_strength {
+        let mut sys_parts: Vec<String> = vec![
+            "You are an open source large language model trained by Meta Superintelligence Labs"
+                .to_string(),
+            "Knowledge cutoff: 2026-02-28.".to_string(),
+        ];
+        let mut start_idx = 0usize;
+        if let Some(first) = messages.first() {
+            if first.role == "system" || first.role == "developer" {
+                let body = esc_special(&extract_text_content(&first.content));
+                if !body.is_empty() {
+                    sys_parts.push(body);
+                }
+                start_idx = 1;
+            }
+        }
+        sys_parts.push(format!("Reasoning strength: {}.", strength));
+        sys_parts.push(
+            "Use the appropriate recipient for each message:\n\n\
+             - \"self\": private reasoning and tool planning.\n\
+             - \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n\
+             - \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n\
+             # Valid recipients: \"self\", \"commentary\", \"user\"."
+                .to_string(),
+        );
+        prompt.push_str("<|start|>system<|message|>");
+        prompt.push_str(&sys_parts.join("\n\n"));
+        prompt.push_str("<|eot|>");
+
+        for msg in &messages[start_idx..] {
+            let body = esc_special(&extract_text_content(&msg.content));
+            match msg.role.as_str() {
+                "system" | "developer" => {
+                    prompt.push_str("<|start|>system<|message|>");
+                    prompt.push_str(&body);
+                    prompt.push_str("<|eot|>");
+                }
+                "user" => {
+                    prompt.push_str("<|start|>user<|message|>");
+                    prompt.push_str(&body);
+                    prompt.push_str("<|eot|>");
+                }
+                "assistant" => {
+                    prompt.push_str("<|start|>assistant to=user<|message|>");
+                    prompt.push_str(&body);
+                    prompt.push_str("<|eot|>");
+                }
+                other => {
+                    prompt.push_str("<|start|>");
+                    prompt.push_str(&esc_special(other));
+                    prompt.push_str("<|message|>");
+                    prompt.push_str(&body);
+                    prompt.push_str("<|eot|>");
+                }
+            }
+        }
+        prompt.push_str("<|start|>assistant");
+        return prompt;
+    }
+
     for msg in messages {
         let body = esc_special(&extract_text_content(&msg.content));
         match msg.role.as_str() {
@@ -471,7 +663,9 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
                         prompt_tokens,
                         emitted_u32: Vec::with_capacity(req.max_tokens.min(1024)),
                         prev_text: String::new(),
+                        prev_reasoning: String::new(),
                         stops: req.stops,
+                        parse_thinking: req.parse_thinking,
                         tx: req.tx,
                     };
                     let mut stopped_early = false;
@@ -725,13 +919,20 @@ fn handle_http_request(
     }
 
     let is_chat = url == "/v1/chat/completions";
-    let (model_name, prompt_str, max_tokens, stream, stops) = if is_chat {
+    let (model_name, prompt_str, max_tokens, stream, stops, parse_thinking) = if is_chat {
         match serde_json::from_str::<ChatCompletionRequest>(&body) {
             Ok(parsed) => {
                 if parsed.messages.is_empty() {
                     send_error(req, 400, "`messages` must be non-empty");
                     return;
                 }
+                let reasoning_strength = match parse_reasoning_effort(parsed.reasoning_effort.as_deref()) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        send_error(req, 400, msg);
+                        return;
+                    }
+                };
                 let max_tok = parsed
                     .max_completion_tokens
                     .or(parsed.max_tokens)
@@ -739,10 +940,11 @@ fn handle_http_request(
                 let stops = parsed.stop.map(|s| s.into_vec()).unwrap_or_default();
                 (
                     parsed.model.unwrap_or_else(|| MODEL_ID.to_string()),
-                    format_chat_prompt(&parsed.messages),
+                    format_chat_prompt(&parsed.messages, reasoning_strength),
                     max_tok,
                     parsed.stream,
                     stops,
+                    reasoning_strength.is_some(),
                 )
             }
             Err(e) => {
@@ -760,6 +962,7 @@ fn handle_http_request(
                     parsed.max_tokens.unwrap_or(256),
                     parsed.stream,
                     stops,
+                    false,
                 )
             }
             Err(e) => {
@@ -789,6 +992,7 @@ fn handle_http_request(
             prompt_ids,
             max_tokens,
             stops,
+            parse_thinking,
             arrived_at: Instant::now(),
             tx: tok_tx,
         })
@@ -835,6 +1039,25 @@ fn handle_http_request(
 
             while let Ok(ev) = tok_rx.recv() {
                 match ev {
+                    TokenEvent::ReasoningDelta(text) => {
+                        let chunk = serde_json::json!({
+                            "id": req_id_clone,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_clone,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "reasoning_content": text },
+                                "finish_reason": null
+                            }]
+                        });
+                        if sse_tx
+                            .send(format!("data: {}\n\n", chunk).into_bytes())
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     TokenEvent::Delta(text) => {
                         let chunk = if is_chat {
                             serde_json::json!({
@@ -917,6 +1140,7 @@ fn handle_http_request(
         let _ = req.respond(resp);
     } else {
         let mut full_text = String::new();
+        let mut full_reasoning = String::new();
         let mut finish_reason = "stop";
         let mut prompt_tokens = 0usize;
         let mut completion_tokens = 0usize;
@@ -924,6 +1148,7 @@ fn handle_http_request(
         while let Ok(ev) = tok_rx.recv() {
             match ev {
                 TokenEvent::Delta(t) => full_text.push_str(&t),
+                TokenEvent::ReasoningDelta(r) => full_reasoning.push_str(&r),
                 TokenEvent::Finished {
                     finish_reason: fr,
                     prompt_tokens: pt,
@@ -942,6 +1167,13 @@ fn handle_http_request(
         }
 
         let resp_json = if is_chat {
+            let mut msg_obj = serde_json::json!({
+                "role": "assistant",
+                "content": full_text
+            });
+            if !full_reasoning.is_empty() {
+                msg_obj["reasoning_content"] = serde_json::Value::String(full_reasoning);
+            }
             serde_json::json!({
                 "id": req_id,
                 "object": "chat.completion",
@@ -949,10 +1181,7 @@ fn handle_http_request(
                 "model": model_name,
                 "choices": [{
                     "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": full_text
-                    },
+                    "message": msg_obj,
                     "finish_reason": finish_reason
                 }],
                 "usage": {
