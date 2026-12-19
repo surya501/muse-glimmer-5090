@@ -49,6 +49,12 @@ impl StopParam {
     }
 }
 
+#[derive(Deserialize, Default)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: bool,
+}
+
 #[derive(Deserialize)]
 struct ChatCompletionRequest {
     #[serde(default)]
@@ -60,6 +66,8 @@ struct ChatCompletionRequest {
     max_completion_tokens: Option<usize>,
     #[serde(default)]
     stream: bool,
+    #[serde(default)]
+    stream_options: Option<StreamOptions>,
     #[serde(default)]
     stop: Option<StopParam>,
     #[serde(default)]
@@ -75,6 +83,8 @@ struct CompletionRequest {
     max_tokens: Option<usize>,
     #[serde(default)]
     stream: bool,
+    #[serde(default)]
+    stream_options: Option<StreamOptions>,
     #[serde(default)]
     stop: Option<StopParam>,
 }
@@ -914,21 +924,24 @@ fn handle_http_request(
 
     let mut body = String::new();
     if let Err(e) = req.as_reader().read_to_string(&mut body) {
+        metrics.requests_err.fetch_add(1, Ordering::Relaxed);
         send_error(req, 400, format!("Failed to read request body: {}", e));
         return;
     }
 
     let is_chat = url == "/v1/chat/completions";
-    let (model_name, prompt_str, max_tokens, stream, stops, parse_thinking) = if is_chat {
+    let (model_name, prompt_str, max_tokens, stream, include_usage, stops, parse_thinking) = if is_chat {
         match serde_json::from_str::<ChatCompletionRequest>(&body) {
             Ok(parsed) => {
                 if parsed.messages.is_empty() {
+                    metrics.requests_err.fetch_add(1, Ordering::Relaxed);
                     send_error(req, 400, "`messages` must be non-empty");
                     return;
                 }
                 let reasoning_strength = match parse_reasoning_effort(parsed.reasoning_effort.as_deref()) {
                     Ok(v) => v,
                     Err(msg) => {
+                        metrics.requests_err.fetch_add(1, Ordering::Relaxed);
                         send_error(req, 400, msg);
                         return;
                     }
@@ -938,16 +951,19 @@ fn handle_http_request(
                     .or(parsed.max_tokens)
                     .unwrap_or(512);
                 let stops = parsed.stop.map(|s| s.into_vec()).unwrap_or_default();
+                let inc_usage = parsed.stream_options.map(|o| o.include_usage).unwrap_or(false);
                 (
                     parsed.model.unwrap_or_else(|| MODEL_ID.to_string()),
                     format_chat_prompt(&parsed.messages, reasoning_strength),
                     max_tok,
                     parsed.stream,
+                    inc_usage,
                     stops,
                     reasoning_strength.is_some(),
                 )
             }
             Err(e) => {
+                metrics.requests_err.fetch_add(1, Ordering::Relaxed);
                 send_error(req, 400, format!("Invalid JSON body: {}", e));
                 return;
             }
@@ -956,16 +972,19 @@ fn handle_http_request(
         match serde_json::from_str::<CompletionRequest>(&body) {
             Ok(parsed) => {
                 let stops = parsed.stop.map(|s| s.into_vec()).unwrap_or_default();
+                let inc_usage = parsed.stream_options.map(|o| o.include_usage).unwrap_or(false);
                 (
                     parsed.model.unwrap_or_else(|| MODEL_ID.to_string()),
                     parsed.prompt,
                     parsed.max_tokens.unwrap_or(256),
                     parsed.stream,
+                    inc_usage,
                     stops,
                     false,
                 )
             }
             Err(e) => {
+                metrics.requests_err.fetch_add(1, Ordering::Relaxed);
                 send_error(req, 400, format!("Invalid JSON body: {}", e));
                 return;
             }
@@ -975,12 +994,14 @@ fn handle_http_request(
     let enc = match tokenizer.encode(prompt_str.as_str(), !is_chat) {
         Ok(e) => e,
         Err(e) => {
+            metrics.requests_err.fetch_add(1, Ordering::Relaxed);
             send_error(req, 400, format!("Tokenization failed: {}", e));
             return;
         }
     };
     let prompt_ids: Vec<i32> = enc.get_ids().iter().map(|&id| id as i32).collect();
     if prompt_ids.is_empty() {
+        metrics.requests_err.fetch_add(1, Ordering::Relaxed);
         send_error(req, 400, "Prompt tokenized to 0 tokens");
         return;
     }
@@ -1091,7 +1112,11 @@ fn handle_http_request(
                             return;
                         }
                     }
-                    TokenEvent::Finished { finish_reason, .. } => {
+                    TokenEvent::Finished {
+                        finish_reason,
+                        prompt_tokens,
+                        completion_tokens,
+                    } => {
                         let chunk = if is_chat {
                             serde_json::json!({
                                 "id": req_id_clone,
@@ -1118,6 +1143,21 @@ fn handle_http_request(
                             })
                         };
                         let _ = sse_tx.send(format!("data: {}\n\n", chunk).into_bytes());
+                        if include_usage {
+                            let usage_chunk = serde_json::json!({
+                                "id": req_id_clone,
+                                "object": if is_chat { "chat.completion.chunk" } else { "text_completion" },
+                                "created": created,
+                                "model": model_clone,
+                                "choices": [],
+                                "usage": {
+                                    "prompt_tokens": prompt_tokens,
+                                    "completion_tokens": completion_tokens,
+                                    "total_tokens": prompt_tokens + completion_tokens
+                                }
+                            });
+                            let _ = sse_tx.send(format!("data: {}\n\n", usage_chunk).into_bytes());
+                        }
                         let _ = sse_tx.send(b"data: [DONE]\n\n".to_vec());
                         break;
                     }

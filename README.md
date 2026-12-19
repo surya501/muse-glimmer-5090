@@ -94,6 +94,23 @@ Starts a multi-user OpenAI-compatible server (`/v1/models`, `/v1/chat/completion
   --port 8000 -b 8 -k 16 -t 64 --cache-cap 4096
 ```
 
+Example request (SSE streaming with `reasoning_effort` and usage stats) and Prometheus metrics:
+
+```bash
+curl -N http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "muse-glimmer-1.5-30b-nvfp4",
+    "messages": [{"role": "user", "content": "Write a Python binary search."}],
+    "reasoning_effort": "low",
+    "max_tokens": 256,
+    "stream": true,
+    "stream_options": {"include_usage": true}
+  }'
+
+curl http://localhost:8000/metrics
+```
+
 ### 6. Batched Benchmarks (`bench`)
 
 ```bash
