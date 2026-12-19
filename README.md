@@ -90,7 +90,7 @@ cargo build --release --locked
 
 ### 5. OpenAI-Compatible HTTP & SSE Server (`serve`)
 
-Starts a multi-user OpenAI-compatible server (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/health`, Prometheus `/metrics`) with chunked SSE streaming (`stream: true`), thinking levels (`"reasoning_effort": "none" | "low" | "medium" | "high" | "xhigh"` streamed via `reasoning_content`), and live DSpark slot recycling across `B` concurrent streams (defaults to `B = 8, K = 16, T = 64` for interactive ~227 tok/s/stream; pass `-b 1 -k 16 -t 0` for single-stream queued mode):
+Starts a multi-user OpenAI-compatible server (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/health`, Prometheus `/metrics`) with chunked SSE streaming (`stream: true`), thinking levels (`"reasoning_effort": "none" | "low" | "medium" | "high" | "xhigh"` streamed via `reasoning_content`), native OpenAI tool / function calling (`tools`, `tool_calls`, `role: "tool"`), and live DSpark slot recycling across `B` concurrent streams (defaults to `B = 8, K = 16, T = 64` for interactive ~227 tok/s/stream; pass `-b 1 -k 16 -t 0` for single-stream queued mode):
 
 ```bash
 ./target/release/muse-glimmer-5090 serve \
@@ -158,7 +158,7 @@ This repo focuses on raw Blackwell CUDA kernel performance for a single model ra
 - [ ] **Chunked Prefill & Dynamic Batch Sizing**: Interleave chunked prefills so long prompts do not pause active decodes, and dynamically scale across multi-shape CUDA Graph buckets (`B ∈ {1, 2, 4, 8, 16, 32, 64, 80}`).
 - [ ] **Paged KV Cache & Prefix Caching (RadixAttention)**: Replace fixed per-stream KV buffers (`--cache-cap`) with a paged KV block allocator and prefix-tree KV reuse across requests sharing system prompts or multi-turn context.
 - [ ] **Full Sampling Controls**: Pure-Rust OpenAI parameter parsing, validation, seeded PRNG, per-slot token history, and exact rejection-sampling scaffolding are implemented in [`src/sampling.rs`](src/sampling.rs) (non-greedy requests return `501 Not Implemented` rather than silently ignoring controls); only the GPU target logit-warping/sampling CUDA kernel remains as TODO.
-- [ ] **Structured Outputs & Tool Calling**: Add grammar/JSON-Schema/regex-constrained decoding via fast FSM logit masks and tool/function-call output parsing.
+- [ ] **Structured Outputs & Tool Calling**: Native OpenAI tool / function calling (`<atem:function_calls>` → `tool_calls`, `role: "tool"` round-tripping, streaming `delta.tool_calls`) is implemented in [`src/tools.rs`](src/tools.rs); grammar / JSON-Schema / CFG-constrained structured outputs remain as TODO.
 - [x] **Prometheus Observability (`/metrics` & `/health`)**: Zero-dependency Prometheus text exposition for TTFT, decode round time, active/queued slots, token counts, and DSpark acceptance/verify efficiency.
 
 ## License

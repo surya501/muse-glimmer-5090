@@ -1,8 +1,14 @@
 use crate::config::load_token_config;
 use crate::engine::{Engine, EngineConfig, Init};
 use crate::sampling::SamplingRequest;
+use crate::tools::{
+    format_assistant_tool_calls_turn, format_tool_output_turn, parse_function_calls,
+    render_recipient_block, render_tool_system_block, resolve_tools, AssistantToolCall,
+    ParsedToolCall, ToolDefinition,
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -31,6 +37,12 @@ struct ChatMessage {
     role: String,
     #[serde(default)]
     content: serde_json::Value,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<AssistantToolCall>>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +85,10 @@ struct ChatCompletionRequest {
     stop: Option<StopParam>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    tools: Option<Vec<ToolDefinition>>,
+    #[serde(default)]
+    tool_choice: Option<serde_json::Value>,
     #[serde(flatten)]
     sampling: SamplingRequest,
 }
@@ -109,6 +125,10 @@ struct OpenAiErrorDetail {
 enum TokenEvent {
     Delta(String),
     ReasoningDelta(String),
+    ToolCall {
+        index: usize,
+        call: ParsedToolCall,
+    },
     Finished {
         finish_reason: &'static str,
         prompt_tokens: usize,
@@ -121,7 +141,8 @@ struct PendingRequest {
     prompt_ids: Vec<i32>,
     max_tokens: usize,
     stops: Vec<String>,
-    parse_thinking: bool,
+    parse_channels: bool,
+    tools: Vec<ToolDefinition>,
     arrived_at: Instant,
     tx: mpsc::Sender<TokenEvent>,
 }
@@ -131,8 +152,10 @@ struct ActiveSlot {
     emitted_u32: Vec<u32>,
     prev_text: String,
     prev_reasoning: String,
+    emitted_tool_calls: usize,
     stops: Vec<String>,
-    parse_thinking: bool,
+    parse_channels: bool,
+    tools: Vec<ToolDefinition>,
     tx: mpsc::Sender<TokenEvent>,
 }
 
@@ -260,11 +283,23 @@ fn trim_trailing_partial_tag(s: &str) -> &str {
     s
 }
 
-/// Parse Muse-Glimmer channel-tagged output (`to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...`)
-/// into `(reasoning_so_far, content_so_far)`.
-fn split_thinking_channels(raw: &str) -> (String, String) {
+/// Extract the recipient name from a channel header such as `to=self` or `to=get_weather`.
+fn extract_channel_recipient(header: &str) -> &str {
+    if let Some(pos) = header.find("to=") {
+        let after = &header[pos + 3..];
+        after.split_whitespace().next().unwrap_or("")
+    } else {
+        header.trim()
+    }
+}
+
+/// Parse Muse-Glimmer channel-tagged output (`to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...`
+/// or `to=<tool_name><|message|><atem:function_calls>...`) into
+/// `(reasoning_so_far, content_so_far, completed_tool_calls)`.
+fn split_thinking_channels(raw: &str, tools: &[ToolDefinition]) -> (String, String, Vec<ParsedToolCall>) {
     let mut reasoning = String::new();
     let mut content = String::new();
+    let mut tool_raw = String::new();
     let mut rest = raw;
 
     loop {
@@ -290,6 +325,7 @@ fn split_thinking_channels(raw: &str) -> (String, String) {
         // Look for `to=<recipient><|message|>` header
         if let Some(msg_idx) = trimmed.find("<|message|>") {
             let header = trimmed[..msg_idx].trim();
+            let recipient = extract_channel_recipient(header);
             let body_start = &trimmed[msg_idx + "<|message|>".len()..];
             let end_idx = body_start
                 .find("<|eom|>")
@@ -299,10 +335,13 @@ fn split_thinking_channels(raw: &str) -> (String, String) {
                 Some(idx) => (&body_start[..idx], &body_start[idx..]),
                 None => (trim_trailing_partial_tag(body_start), ""),
             };
-            if header.contains("to=self") {
+            if recipient == "self" {
                 reasoning.push_str(segment);
-            } else {
+            } else if recipient == "user" || recipient == "commentary" || tools.is_empty() {
                 content.push_str(segment);
+            } else {
+                tool_raw.push_str(segment);
+                tool_raw.push('\n');
             }
             if next.is_empty() {
                 break;
@@ -314,21 +353,35 @@ fn split_thinking_channels(raw: &str) -> (String, String) {
         }
     }
 
-    (reasoning, content)
+    let tool_calls = if tool_raw.is_empty() {
+        Vec::new()
+    } else {
+        parse_function_calls(&tool_raw, tools)
+    };
+
+    (reasoning, content, tool_calls)
 }
 
 impl ActiveSlot {
+    fn final_finish_reason(&self, base_reason: &'static str) -> &'static str {
+        if self.emitted_tool_calls > 0 && base_reason == "stop" {
+            "tool_calls"
+        } else {
+            base_reason
+        }
+    }
+
     fn push_token(&mut self, tok: i32, eos_ids: &[i32], tokenizer: &Tokenizer) -> bool {
         if eos_ids.contains(&tok) {
             return true;
         }
         self.emitted_u32.push(tok as u32);
-        if self.parse_thinking {
+        if self.parse_channels {
             if let Ok(raw) = tokenizer.decode(&self.emitted_u32, false) {
                 if raw.ends_with('\u{FFFD}') {
                     return true;
                 }
-                let (reasoning, content) = split_thinking_channels(&raw);
+                let (reasoning, content, tool_calls) = split_thinking_channels(&raw, &self.tools);
                 if reasoning.len() > self.prev_reasoning.len()
                     && reasoning.starts_with(&self.prev_reasoning)
                 {
@@ -336,6 +389,18 @@ impl ActiveSlot {
                     self.prev_reasoning = reasoning;
                     if self.tx.send(TokenEvent::ReasoningDelta(delta)).is_err() {
                         return false;
+                    }
+                }
+                if tool_calls.len() > self.emitted_tool_calls {
+                    for (idx, call) in tool_calls
+                        .into_iter()
+                        .enumerate()
+                        .skip(self.emitted_tool_calls)
+                    {
+                        if self.tx.send(TokenEvent::ToolCall { index: idx, call }).is_err() {
+                            return false;
+                        }
+                        self.emitted_tool_calls = idx + 1;
                     }
                 }
                 for stop in &self.stops {
@@ -508,13 +573,67 @@ fn parse_reasoning_effort(val: Option<&str>) -> std::result::Result<Option<u32>,
     }
 }
 
+fn append_chat_messages(prompt: &mut String, messages: &[ChatMessage]) {
+    let mut call_id_to_name: HashMap<String, String> = HashMap::new();
+
+    for msg in messages {
+        let raw_content = extract_text_content(&msg.content);
+        let body = esc_special(&raw_content);
+        match msg.role.as_str() {
+            "system" | "developer" => {
+                prompt.push_str("<|start|>system<|message|>");
+                prompt.push_str(&body);
+                prompt.push_str("<|eot|>");
+            }
+            "user" => {
+                prompt.push_str("<|start|>user<|message|>");
+                prompt.push_str(&body);
+                prompt.push_str("<|eot|>");
+            }
+            "assistant" => {
+                if let Some(calls) = msg.tool_calls.as_deref().filter(|c| !c.is_empty()) {
+                    prompt.push_str(&format_assistant_tool_calls_turn(
+                        &raw_content,
+                        calls,
+                        &mut call_id_to_name,
+                    ));
+                } else {
+                    prompt.push_str("<|start|>assistant to=user<|message|>");
+                    prompt.push_str(&body);
+                    prompt.push_str("<|eot|>");
+                }
+            }
+            "tool" => {
+                prompt.push_str(&format_tool_output_turn(
+                    msg.name.as_deref(),
+                    msg.tool_call_id.as_deref(),
+                    &raw_content,
+                    &call_id_to_name,
+                ));
+            }
+            other => {
+                prompt.push_str("<|start|>");
+                prompt.push_str(&esc_special(other));
+                prompt.push_str("<|message|>");
+                prompt.push_str(&body);
+                prompt.push_str("<|eot|>");
+            }
+        }
+    }
+}
+
 /// Format OpenAI `messages[]` using Muse-Glimmer's native turn markers.
-/// When `reasoning_strength` is `Some(8|32|256|512)`, injects Meta's reasoning strength &
-/// recipient rules and opens `<|start|>assistant` so the model emits `to=self` then `to=user`.
-fn format_chat_prompt(messages: &[ChatMessage], reasoning_strength: Option<u32>) -> String {
+/// When `reasoning_strength` is `Some(8|32|256|512)` or `tools` is non-empty, injects
+/// Meta's system header, optional reasoning strength, tool schemas, and recipient rules,
+/// and opens `<|start|>assistant` so the model routes to `to=self`, `to=<tool_name>`, or `to=user`.
+fn format_chat_prompt(
+    messages: &[ChatMessage],
+    reasoning_strength: Option<u32>,
+    tools: &[ToolDefinition],
+) -> String {
     let mut prompt = String::from("<|begin_of_text|>");
 
-    if let Some(strength) = reasoning_strength {
+    if reasoning_strength.is_some() || !tools.is_empty() {
         let mut sys_parts: Vec<String> = vec![
             "You are an open source large language model trained by Meta Superintelligence Labs"
                 .to_string(),
@@ -530,77 +649,24 @@ fn format_chat_prompt(messages: &[ChatMessage], reasoning_strength: Option<u32>)
                 start_idx = 1;
             }
         }
-        sys_parts.push(format!("Reasoning strength: {}.", strength));
-        sys_parts.push(
-            "Use the appropriate recipient for each message:\n\n\
-             - \"self\": private reasoning and tool planning.\n\
-             - \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n\
-             - \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n\
-             # Valid recipients: \"self\", \"commentary\", \"user\"."
-                .to_string(),
-        );
+        if let Some(strength) = reasoning_strength {
+            sys_parts.push(format!("Reasoning strength: {}.", strength));
+        }
+        if !tools.is_empty() {
+            sys_parts.push(render_tool_system_block(tools));
+        }
+        sys_parts.push(render_recipient_block(tools));
+
         prompt.push_str("<|start|>system<|message|>");
         prompt.push_str(&sys_parts.join("\n\n"));
         prompt.push_str("<|eot|>");
 
-        for msg in &messages[start_idx..] {
-            let body = esc_special(&extract_text_content(&msg.content));
-            match msg.role.as_str() {
-                "system" | "developer" => {
-                    prompt.push_str("<|start|>system<|message|>");
-                    prompt.push_str(&body);
-                    prompt.push_str("<|eot|>");
-                }
-                "user" => {
-                    prompt.push_str("<|start|>user<|message|>");
-                    prompt.push_str(&body);
-                    prompt.push_str("<|eot|>");
-                }
-                "assistant" => {
-                    prompt.push_str("<|start|>assistant to=user<|message|>");
-                    prompt.push_str(&body);
-                    prompt.push_str("<|eot|>");
-                }
-                other => {
-                    prompt.push_str("<|start|>");
-                    prompt.push_str(&esc_special(other));
-                    prompt.push_str("<|message|>");
-                    prompt.push_str(&body);
-                    prompt.push_str("<|eot|>");
-                }
-            }
-        }
+        append_chat_messages(&mut prompt, &messages[start_idx..]);
         prompt.push_str("<|start|>assistant");
         return prompt;
     }
 
-    for msg in messages {
-        let body = esc_special(&extract_text_content(&msg.content));
-        match msg.role.as_str() {
-            "system" | "developer" => {
-                prompt.push_str("<|start|>system<|message|>");
-                prompt.push_str(&body);
-                prompt.push_str("<|eot|>");
-            }
-            "user" => {
-                prompt.push_str("<|start|>user<|message|>");
-                prompt.push_str(&body);
-                prompt.push_str("<|eot|>");
-            }
-            "assistant" => {
-                prompt.push_str("<|start|>assistant to=user<|message|>");
-                prompt.push_str(&body);
-                prompt.push_str("<|eot|>");
-            }
-            other => {
-                prompt.push_str("<|start|>");
-                prompt.push_str(&esc_special(other));
-                prompt.push_str("<|message|>");
-                prompt.push_str(&body);
-                prompt.push_str("<|eot|>");
-            }
-        }
-    }
+    append_chat_messages(&mut prompt, messages);
     prompt.push_str("<|start|>assistant to=user<|message|>");
     prompt
 }
@@ -679,8 +745,10 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
                         emitted_u32: Vec::with_capacity(req.max_tokens.min(1024)),
                         prev_text: String::new(),
                         prev_reasoning: String::new(),
+                        emitted_tool_calls: 0,
                         stops: req.stops,
-                        parse_thinking: req.parse_thinking,
+                        parse_channels: req.parse_channels,
+                        tools: req.tools,
                         tx: req.tx,
                     };
                     let mut stopped_early = false;
@@ -695,14 +763,14 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
                     if let Some(reason) = finish_opt {
                         metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
                         let _ = active.tx.send(TokenEvent::Finished {
-                            finish_reason: reason,
+                            finish_reason: active.final_finish_reason(reason),
                             prompt_tokens,
                             completion_tokens: active.emitted_u32.len(),
                         });
                     } else if stopped_early {
                         metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
                         let _ = active.tx.send(TokenEvent::Finished {
-                            finish_reason: "stop",
+                            finish_reason: active.final_finish_reason("stop"),
                             prompt_tokens,
                             completion_tokens: active.emitted_u32.len(),
                         });
@@ -796,8 +864,9 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
                         if let Some(slot) = slots[b].take() {
                             worker_metrics.active_slots.fetch_sub(1, Ordering::Relaxed);
                             worker_metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
+                            let final_reason = slot.final_finish_reason(reason);
                             let _ = slot.tx.send(TokenEvent::Finished {
-                                finish_reason: reason,
+                                finish_reason: final_reason,
                                 prompt_tokens: slot.prompt_tokens,
                                 completion_tokens: slot.emitted_u32.len(),
                             });
@@ -942,7 +1011,8 @@ fn handle_http_request(
         stream,
         include_usage,
         stops,
-        parse_thinking,
+        parse_channels,
+        tools,
         sampling_params,
     ) = if is_chat {
         match serde_json::from_str::<ChatCompletionRequest>(&body) {
@@ -960,20 +1030,31 @@ fn handle_http_request(
                         return;
                     }
                 };
+                let resolved_tools = match resolve_tools(parsed.tools, parsed.tool_choice.as_ref()) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+                        send_error(req, 400, msg);
+                        return;
+                    }
+                };
                 let max_tok = parsed
                     .max_completion_tokens
                     .or(parsed.max_tokens)
                     .unwrap_or(512);
                 let stops = parsed.stop.map(|s| s.into_vec()).unwrap_or_default();
                 let inc_usage = parsed.stream_options.map(|o| o.include_usage).unwrap_or(false);
+                let prompt = format_chat_prompt(&parsed.messages, reasoning_strength, &resolved_tools);
+                let parse_ch = reasoning_strength.is_some() || !resolved_tools.is_empty();
                 (
                     parsed.model.unwrap_or_else(|| MODEL_ID.to_string()),
-                    format_chat_prompt(&parsed.messages, reasoning_strength),
+                    prompt,
                     max_tok,
                     parsed.stream,
                     inc_usage,
                     stops,
-                    reasoning_strength.is_some(),
+                    parse_ch,
+                    resolved_tools,
                     parsed.sampling.into_params(),
                 )
             }
@@ -996,6 +1077,7 @@ fn handle_http_request(
                     inc_usage,
                     stops,
                     false,
+                    Vec::new(),
                     parsed.sampling.into_params(),
                 )
             }
@@ -1044,7 +1126,8 @@ fn handle_http_request(
             prompt_ids,
             max_tokens,
             stops,
-            parse_thinking,
+            parse_channels,
+            tools,
             arrived_at: Instant::now(),
             tx: tok_tx,
         })
@@ -1100,6 +1183,27 @@ fn handle_http_request(
                             "choices": [{
                                 "index": 0,
                                 "delta": { "reasoning_content": text },
+                                "finish_reason": null
+                            }]
+                        });
+                        if sse_tx
+                            .send(format!("data: {}\n\n", chunk).into_bytes())
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    TokenEvent::ToolCall { index, call } => {
+                        let chunk = serde_json::json!({
+                            "id": req_id_clone,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_clone,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [call.to_openai_delta_json(index)]
+                                },
                                 "finish_reason": null
                             }]
                         });
@@ -1212,6 +1316,7 @@ fn handle_http_request(
     } else {
         let mut full_text = String::new();
         let mut full_reasoning = String::new();
+        let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
         let mut finish_reason = "stop";
         let mut prompt_tokens = 0usize;
         let mut completion_tokens = 0usize;
@@ -1220,6 +1325,7 @@ fn handle_http_request(
             match ev {
                 TokenEvent::Delta(t) => full_text.push_str(&t),
                 TokenEvent::ReasoningDelta(r) => full_reasoning.push_str(&r),
+                TokenEvent::ToolCall { call, .. } => tool_calls.push(call),
                 TokenEvent::Finished {
                     finish_reason: fr,
                     prompt_tokens: pt,
@@ -1238,12 +1344,22 @@ fn handle_http_request(
         }
 
         let resp_json = if is_chat {
+            let content_val = if !tool_calls.is_empty() && full_text.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(full_text)
+            };
             let mut msg_obj = serde_json::json!({
                 "role": "assistant",
-                "content": full_text
+                "content": content_val
             });
             if !full_reasoning.is_empty() {
                 msg_obj["reasoning_content"] = serde_json::Value::String(full_reasoning);
+            }
+            if !tool_calls.is_empty() {
+                msg_obj["tool_calls"] = serde_json::Value::Array(
+                    tool_calls.iter().map(|c| c.to_openai_json()).collect(),
+                );
             }
             serde_json::json!({
                 "id": req_id,
@@ -1280,5 +1396,110 @@ fn handle_http_request(
             })
         };
         send_json(req, 200, &resp_json);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::{AssistantFunctionCall, FunctionDefinition};
+
+    fn sample_tools() -> Vec<ToolDefinition> {
+        vec![ToolDefinition {
+            tool_type: "function".to_string(),
+            function: FunctionDefinition {
+                name: "get_weather".to_string(),
+                description: Some("Get current weather for a city".to_string()),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "location": { "type": "string" },
+                        "unit": { "type": "string" }
+                    },
+                    "required": ["location"]
+                })),
+            },
+        }]
+    }
+
+    #[test]
+    fn format_chat_prompt_with_tools_ends_with_assistant_header() {
+        let msgs = vec![ChatMessage {
+            role: "user".to_string(),
+            content: serde_json::json!("What is the weather in Tokyo?"),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+        let tools = sample_tools();
+        let prompt = format_chat_prompt(&msgs, None, &tools);
+        assert!(prompt.contains("Here are the functions available in JSONSchema format:"));
+        assert!(prompt.contains("# Valid recipients: \"self\", \"commentary\", \"get_weather\", \"user\"."));
+        assert!(prompt.ends_with("<|start|>assistant"));
+        assert!(!prompt.ends_with("to=user<|message|>"));
+    }
+
+    #[test]
+    fn format_chat_prompt_handles_tool_roundtrip_history() {
+        let msgs = vec![
+            ChatMessage {
+                role: "user".to_string(),
+                content: serde_json::json!("Weather in Tokyo?"),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: serde_json::Value::Null,
+                name: None,
+                tool_call_id: None,
+                tool_calls: Some(vec![AssistantToolCall {
+                    id: "call_0".to_string(),
+                    call_type: "function".to_string(),
+                    function: AssistantFunctionCall {
+                        name: "get_weather".to_string(),
+                        arguments: "{\"location\":\"Tokyo\"}".to_string(),
+                    },
+                }]),
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                content: serde_json::json!("{\"temp_c\": 21}"),
+                name: None,
+                tool_call_id: Some("call_0".to_string()),
+                tool_calls: None,
+            },
+        ];
+        let prompt = format_chat_prompt(&msgs, None, &sample_tools());
+        assert!(prompt.contains("<|start|>assistant to=get_weather<|message|><atem:function_calls>"));
+        assert!(prompt.contains("<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\n{\"temp_c\": 21}\n</tool_output><|eot|>"));
+    }
+
+    #[test]
+    fn split_channels_routes_reasoning_commentary_and_parallel_tools() {
+        let tools = sample_tools();
+        let raw = " to=self<|message|>Need Tokyo and Paris weather.<|eom|>\
+                   <|start|>assistant to=commentary<|message|>Checking weather...<|eom|>\
+                   <|start|>assistant to=get_weather<|message|><atem:function_calls>\n\
+                   <atem:invoke name=\"get_weather\">\n\
+                   <atem:parameter name=\"location\">Tokyo</atem:parameter>\n\
+                   </atem:invoke>\n\
+                   </atem:function_calls><|eom|>\
+                   <|start|>assistant to=get_weather<|message|><atem:function_calls>\n\
+                   <atem:invoke name=\"get_weather\">\n\
+                   <atem:parameter name=\"location\">Paris</atem:parameter>\n\
+                   </atem:invoke>\n\
+                   </atem:function_calls><|eot|>";
+
+        let (reasoning, content, calls) = split_thinking_channels(raw, &tools);
+        assert_eq!(reasoning, "Need Tokyo and Paris weather.");
+        assert_eq!(content, "Checking weather...");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_0");
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].arguments, "{\"location\":\"Tokyo\"}");
+        assert_eq!(calls[1].id, "call_1");
+        assert_eq!(calls[1].arguments, "{\"location\":\"Paris\"}");
     }
 }

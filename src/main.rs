@@ -5,6 +5,7 @@ mod engine;
 mod kernels;
 mod sampling;
 mod server;
+mod tools;
 mod weights;
 
 use anyhow::{bail, Context, Result};
