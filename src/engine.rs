@@ -957,7 +957,7 @@ impl Engine<Prefilled> {
                     b,
                     k_blk,
                     cache_cap,
-                    cache_cap,
+                    SWA_WINDOW,
                 )?;
                 self.inner.quant_act(self.inner.buf_attn_o.as_ptr(), m_batch, Q_DIM)?;
                 self.inner.linear(o_ptr, self.inner.buf_delta.as_mut_ptr(), m_batch, D_MODEL, Q_DIM)?;
