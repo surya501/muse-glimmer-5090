@@ -133,6 +133,14 @@ enum Commands {
         /// Maximum prompt length in tokens (must be <= cache_cap - k_blk)
         #[arg(long, default_value_t = 2048)]
         max_prompt_len: usize,
+
+        /// Default max_tokens when a request omits max_tokens/max_completion_tokens (0 = remaining KV cache budget)
+        #[arg(long, default_value_t = 0)]
+        default_max_tokens: usize,
+
+        /// Model identifier advertised by /v1/models and response payloads
+        #[arg(long, default_value = "muse-glimmer-1.5-30b-nvfp4")]
+        model_id: String,
     },
 }
 
@@ -357,6 +365,8 @@ fn main() -> Result<()> {
             dspark_budget,
             cache_cap,
             max_prompt_len,
+            default_max_tokens,
+            model_id,
         } => {
             server::run_server(server::ServeOptions {
                 target,
@@ -368,6 +378,8 @@ fn main() -> Result<()> {
                 dspark_budget,
                 cache_cap,
                 max_prompt_len,
+                default_max_tokens,
+                model_id,
             })?;
         }
     }

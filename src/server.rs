@@ -2,9 +2,9 @@ use crate::config::load_token_config;
 use crate::engine::{Engine, EngineConfig, Init};
 use crate::sampling::SamplingRequest;
 use crate::tools::{
-    format_assistant_tool_calls_turn, format_tool_output_turn, parse_function_calls,
-    render_recipient_block, render_tool_system_block, resolve_tools, AssistantToolCall,
-    ParsedToolCall, ToolDefinition,
+    esc, esc_header, format_assistant_tool_calls_turn, format_tool_output_turn,
+    parse_function_calls, render_recipient_block, render_tool_system_block, resolve_tools,
+    AssistantToolCall, ParsedToolCall, ToolDefinition,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use tokenizers::Tokenizer;
 
-const MODEL_ID: &str = "muse-glimmer-1.5-30b-nvfp4";
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const SSE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -27,14 +26,16 @@ struct RequestLimits {
     cache_cap: usize,
     k_blk: usize,
     max_prompt_len: usize,
+    default_max_tokens: usize,
 }
 
 impl RequestLimits {
-    fn new(cache_cap: usize, k_blk: usize, max_prompt_len: usize) -> Self {
+    fn new(cache_cap: usize, k_blk: usize, max_prompt_len: usize, default_max_tokens: usize) -> Self {
         Self {
             cache_cap,
             k_blk,
             max_prompt_len,
+            default_max_tokens,
         }
     }
 
@@ -58,9 +59,11 @@ pub struct ServeOptions {
     pub dspark_budget: usize,
     pub cache_cap: usize,
     pub max_prompt_len: usize,
+    pub default_max_tokens: usize,
+    pub model_id: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct ChatMessage {
     role: String,
     #[serde(default)]
@@ -71,6 +74,10 @@ struct ChatMessage {
     tool_call_id: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<AssistantToolCall>>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -96,6 +103,20 @@ struct StreamOptions {
     include_usage: bool,
 }
 
+#[derive(Deserialize, Default)]
+struct ReasoningOptions {
+    #[serde(default)]
+    effort: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ChatTemplateKwargs {
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    reasoning_strength: Option<serde_json::Value>,
+}
+
 #[derive(Deserialize)]
 struct ChatCompletionRequest {
     #[serde(default)]
@@ -113,6 +134,12 @@ struct ChatCompletionRequest {
     stop: Option<StopParam>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    reasoning: Option<ReasoningOptions>,
+    #[serde(default)]
+    chat_template_kwargs: Option<ChatTemplateKwargs>,
+    #[serde(default)]
+    response_format: Option<serde_json::Value>,
     #[serde(default)]
     tools: Option<Vec<ToolDefinition>>,
     #[serde(default)]
@@ -150,6 +177,13 @@ struct OpenAiErrorDetail {
     err_type: &'static str,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RequestTimings {
+    ttft_ms: f64,
+    prefill_tok_s: f64,
+    decode_tok_s: f64,
+}
+
 enum TokenEvent {
     Delta(String),
     ReasoningDelta(String),
@@ -161,6 +195,7 @@ enum TokenEvent {
         finish_reason: &'static str,
         prompt_tokens: usize,
         completion_tokens: usize,
+        timings: RequestTimings,
     },
     Error(String),
 }
@@ -324,10 +359,16 @@ struct ActiveSlot {
     emitted_u32: Vec<u32>,
     prev_text: String,
     prev_reasoning: String,
+    latest_content: String,
+    latest_reasoning: String,
+    stop_hit: bool,
     emitted_tool_calls: usize,
     stops: Vec<String>,
     parse_channels: bool,
     tools: Vec<ToolDefinition>,
+    ttft_ms: f64,
+    prefill_tok_s: f64,
+    first_token_at: Instant,
     cancel: CancelToken,
     tx: mpsc::Sender<TokenEvent>,
     guard: ActiveSlotGuard,
@@ -477,10 +518,48 @@ fn extract_channel_recipient(header: &str) -> &str {
     }
 }
 
+/// Find the earliest byte offset in `text` where any non-empty stop string matches.
+fn find_earliest_stop(text: &str, stops: &[String]) -> Option<usize> {
+    stops
+        .iter()
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| text.find(s.as_str()))
+        .min()
+}
+
+/// Return the longest prefix of `text` that cannot be the start of any stop string in `stops`,
+/// holding back any trailing suffix that matches a proper prefix of a stop string (up to
+/// `max_stop_len - 1` bytes, respecting UTF-8 char boundaries).
+fn stop_safe_prefix<'a>(text: &'a str, stops: &[String]) -> &'a str {
+    let max_stop_len = stops.iter().map(|s| s.len()).max().unwrap_or(0);
+    if max_stop_len <= 1 || text.is_empty() {
+        return text;
+    }
+    let mut start = text.len().saturating_sub(max_stop_len - 1);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    for (rel_idx, _) in text[start..].char_indices() {
+        let idx = start + rel_idx;
+        let suffix = &text[idx..];
+        if stops
+            .iter()
+            .any(|s| s.len() > suffix.len() && s.starts_with(suffix))
+        {
+            return &text[..idx];
+        }
+    }
+    text
+}
+
 /// Parse Muse-Glimmer channel-tagged output (`to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...`
 /// or `to=<tool_name><|message|><atem:function_calls>...`) into
 /// `(reasoning_so_far, content_so_far, completed_tool_calls)`.
-fn split_thinking_channels(raw: &str, tools: &[ToolDefinition]) -> (String, String, Vec<ParsedToolCall>) {
+fn split_thinking_channels_inner(
+    raw: &str,
+    tools: &[ToolDefinition],
+    is_final: bool,
+) -> (String, String, Vec<ParsedToolCall>) {
     let mut reasoning = String::new();
     let mut content = String::new();
     let mut tool_raw = String::new();
@@ -511,12 +590,13 @@ fn split_thinking_channels(raw: &str, tools: &[ToolDefinition]) -> (String, Stri
             let header = trimmed[..msg_idx].trim();
             let recipient = extract_channel_recipient(header);
             let body_start = &trimmed[msg_idx + "<|message|>".len()..];
-            let end_idx = body_start
-                .find("<|eom|>")
-                .or_else(|| body_start.find("<|eot|>"))
-                .or_else(|| body_start.find("<|end_of_text|>"));
+            let end_idx = ["<|eom|>", "<|eot|>", "<|end_of_text|>"]
+                .iter()
+                .filter_map(|m| body_start.find(m))
+                .min();
             let (segment, next) = match end_idx {
                 Some(idx) => (&body_start[..idx], &body_start[idx..]),
+                None if is_final => (body_start, ""),
                 None => (trim_trailing_partial_tag(body_start), ""),
             };
             if recipient == "self" {
@@ -546,6 +626,13 @@ fn split_thinking_channels(raw: &str, tools: &[ToolDefinition]) -> (String, Stri
     (reasoning, content, tool_calls)
 }
 
+fn split_thinking_channels(
+    raw: &str,
+    tools: &[ToolDefinition],
+) -> (String, String, Vec<ParsedToolCall>) {
+    split_thinking_channels_inner(raw, tools, false)
+}
+
 impl ActiveSlot {
     fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
@@ -563,6 +650,115 @@ impl ActiveSlot {
         }
     }
 
+    fn finish_timings(&self) -> RequestTimings {
+        let decode_tokens = self.emitted_u32.len().saturating_sub(1);
+        let decode_s = self.first_token_at.elapsed().as_secs_f64();
+        let decode_tok_s = if decode_tokens > 0 && decode_s > 0.0 {
+            decode_tokens as f64 / decode_s
+        } else {
+            0.0
+        };
+        RequestTimings {
+            ttft_ms: self.ttft_ms,
+            prefill_tok_s: self.prefill_tok_s,
+            decode_tok_s,
+        }
+    }
+
+    fn emit_content_with_stops(&mut self, content: &str, latest_full: String) -> bool {
+        if !self.stops.is_empty() {
+            if let Some(pos) = find_earliest_stop(content, &self.stops) {
+                let clean = &content[..pos];
+                self.stop_hit = true;
+                self.latest_content = clean.to_string();
+                if clean.len() > self.prev_text.len() && clean.starts_with(&self.prev_text) {
+                    let delta = clean[self.prev_text.len()..].to_string();
+                    self.prev_text = clean.to_string();
+                    let _ = self.tx.send(TokenEvent::Delta(delta));
+                }
+                return false;
+            }
+        }
+        self.latest_content = latest_full;
+        let emit_up_to = if self.stops.is_empty() {
+            content
+        } else {
+            stop_safe_prefix(content, &self.stops)
+        };
+        if emit_up_to.len() > self.prev_text.len() && emit_up_to.starts_with(&self.prev_text) {
+            let delta = emit_up_to[self.prev_text.len()..].to_string();
+            self.prev_text = emit_up_to.to_string();
+            if self.tx.send(TokenEvent::Delta(delta)).is_err() {
+                return false; // Client disconnected
+            }
+        }
+        true
+    }
+
+    fn process_decoded_text(&mut self, decoded: &str) -> bool {
+        if self.parse_channels {
+            let (reasoning, content, tool_calls) =
+                split_thinking_channels_inner(decoded, &self.tools, false);
+            let (reasoning_final, content_final, _) =
+                split_thinking_channels_inner(decoded, &self.tools, true);
+            if reasoning.len() > self.prev_reasoning.len()
+                && reasoning.starts_with(&self.prev_reasoning)
+            {
+                let delta = reasoning[self.prev_reasoning.len()..].to_string();
+                self.prev_reasoning = reasoning;
+                if self.tx.send(TokenEvent::ReasoningDelta(delta)).is_err() {
+                    return false;
+                }
+            }
+            self.latest_reasoning = reasoning_final;
+            if tool_calls.len() > self.emitted_tool_calls {
+                for (idx, call) in tool_calls
+                    .into_iter()
+                    .enumerate()
+                    .skip(self.emitted_tool_calls)
+                {
+                    if self.tx.send(TokenEvent::ToolCall { index: idx, call }).is_err() {
+                        return false;
+                    }
+                    self.emitted_tool_calls = idx + 1;
+                }
+            }
+            return self.emit_content_with_stops(&content, content_final);
+        }
+
+        self.emit_content_with_stops(decoded, decoded.to_string())
+    }
+
+    /// Flush any trailing text held back for multi-token stop-string prefix matching or
+    /// `trim_trailing_partial_tag` (e.g. a genuine trailing `<`) before emitting `Finished`.
+    fn flush_pending(&mut self) {
+        if self.is_cancelled() || self.stop_hit {
+            return;
+        }
+        if self.parse_channels
+            && self.latest_reasoning.len() > self.prev_reasoning.len()
+            && self.latest_reasoning.starts_with(&self.prev_reasoning)
+        {
+            let delta = self.latest_reasoning[self.prev_reasoning.len()..].to_string();
+            self.prev_reasoning = self.latest_reasoning.clone();
+            let _ = self.tx.send(TokenEvent::ReasoningDelta(delta));
+        }
+        let final_content = if self.stops.is_empty() {
+            self.latest_content.as_str()
+        } else {
+            match find_earliest_stop(&self.latest_content, &self.stops) {
+                Some(pos) => &self.latest_content[..pos],
+                None => self.latest_content.as_str(),
+            }
+        };
+        if final_content.len() > self.prev_text.len() && final_content.starts_with(&self.prev_text)
+        {
+            let delta = final_content[self.prev_text.len()..].to_string();
+            self.prev_text = final_content.to_string();
+            let _ = self.tx.send(TokenEvent::Delta(delta));
+        }
+    }
+
     fn push_token(&mut self, tok: i32, eos_ids: &[i32], tokenizer: &Tokenizer) -> bool {
         if self.is_cancelled() {
             return false;
@@ -574,80 +770,12 @@ impl ActiveSlot {
             return false;
         };
         self.emitted_u32.push(tok_u32);
-        if self.parse_channels {
-            if let Ok(raw) = tokenizer.decode(&self.emitted_u32, false) {
-                if raw.ends_with('\u{FFFD}') {
-                    return true;
-                }
-                let (reasoning, content, tool_calls) = split_thinking_channels(&raw, &self.tools);
-                if reasoning.len() > self.prev_reasoning.len()
-                    && reasoning.starts_with(&self.prev_reasoning)
-                {
-                    let delta = reasoning[self.prev_reasoning.len()..].to_string();
-                    self.prev_reasoning = reasoning;
-                    if self.tx.send(TokenEvent::ReasoningDelta(delta)).is_err() {
-                        return false;
-                    }
-                }
-                if tool_calls.len() > self.emitted_tool_calls {
-                    for (idx, call) in tool_calls
-                        .into_iter()
-                        .enumerate()
-                        .skip(self.emitted_tool_calls)
-                    {
-                        if self.tx.send(TokenEvent::ToolCall { index: idx, call }).is_err() {
-                            return false;
-                        }
-                        self.emitted_tool_calls = idx + 1;
-                    }
-                }
-                for stop in &self.stops {
-                    if let Some(pos) = content.find(stop.as_str()) {
-                        let clean = &content[..pos];
-                        if clean.len() > self.prev_text.len()
-                            && clean.starts_with(&self.prev_text)
-                        {
-                            let delta = clean[self.prev_text.len()..].to_string();
-                            self.prev_text = clean.to_string();
-                            let _ = self.tx.send(TokenEvent::Delta(delta));
-                        }
-                        return false;
-                    }
-                }
-                if content.len() > self.prev_text.len() && content.starts_with(&self.prev_text) {
-                    let delta = content[self.prev_text.len()..].to_string();
-                    self.prev_text = content;
-                    if self.tx.send(TokenEvent::Delta(delta)).is_err() {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        }
-
-        if let Ok(full) = tokenizer.decode(&self.emitted_u32, true) {
-            if full.ends_with('\u{FFFD}') {
+        let skip_special = !self.parse_channels;
+        if let Ok(decoded) = tokenizer.decode(&self.emitted_u32, skip_special) {
+            if decoded.ends_with('\u{FFFD}') {
                 return true;
             }
-            // Check stop strings
-            for stop in &self.stops {
-                if let Some(pos) = full.find(stop.as_str()) {
-                    let clean = &full[..pos];
-                    if clean.len() > self.prev_text.len() && clean.starts_with(&self.prev_text) {
-                        let delta = clean[self.prev_text.len()..].to_string();
-                        self.prev_text = clean.to_string();
-                        let _ = self.tx.send(TokenEvent::Delta(delta));
-                    }
-                    return false;
-                }
-            }
-            if full.len() > self.prev_text.len() && full.starts_with(&self.prev_text) {
-                let delta = full[self.prev_text.len()..].to_string();
-                self.prev_text = full;
-                if self.tx.send(TokenEvent::Delta(delta)).is_err() {
-                    return false; // Client disconnected
-                }
-            }
+            return self.process_decoded_text(&decoded);
         }
         true
     }
@@ -778,7 +906,11 @@ fn validate_prompt_and_max_tokens(
             prompt_tokens, limits.cache_cap
         ));
     }
-    let raw_max = requested_max_tokens.unwrap_or(default_max_tokens).max(1);
+    let raw_max = match requested_max_tokens {
+        Some(n) => n.max(1),
+        None if default_max_tokens == 0 => remaining_budget,
+        None => default_max_tokens,
+    };
     Ok(raw_max.min(remaining_budget))
 }
 
@@ -787,6 +919,45 @@ fn unix_ts() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Convert days since Unix epoch (1970-01-01) to proleptic Gregorian `(year, month, day)`.
+/// Howard Hinnant's `civil_from_days` algorithm (public domain).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
+fn current_utc_date() -> String {
+    let days = (unix_ts() / 86_400) as i64;
+    let (y, m, d) = civil_from_days(days);
+    format!("{:04}-{:02}-{:02}", y, m, d)
+}
+
+fn request_wants_timings(headers: &[Header]) -> bool {
+    headers.iter().any(|h| {
+        h.field.as_str().as_str().eq_ignore_ascii_case("x-muse-timings")
+            && h.value.as_str().trim() == "1"
+    })
+}
+
+fn format_timings_header(t: RequestTimings) -> String {
+    let round2 = |v: f64| (v * 100.0).round() / 100.0;
+    serde_json::json!({
+        "ttft_ms": round2(t.ttft_ms),
+        "prefill_tok_s": round2(t.prefill_tok_s),
+        "decode_tok_s": round2(t.decode_tok_s),
+    })
+    .to_string()
 }
 
 fn cors_headers(content_type: &str) -> Vec<Header> {
@@ -799,9 +970,14 @@ fn cors_headers(content_type: &str) -> Vec<Header> {
     ]
 }
 
-fn send_json(req: Request, status: u16, body: &impl Serialize) {
+fn send_json_with_headers(
+    req: Request,
+    status: u16,
+    body: &impl Serialize,
+    extra_headers: Vec<Header>,
+) {
     let payload = serde_json::to_string(body).unwrap_or_else(|_| "{}".to_string());
-    let resp = Response::from_string(payload)
+    let mut resp = Response::from_string(payload)
         .with_status_code(StatusCode(status))
         .with_header(Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap())
         .with_header(Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap())
@@ -810,7 +986,14 @@ fn send_json(req: Request, status: u16, body: &impl Serialize) {
             Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"GET, POST, OPTIONS"[..])
                 .unwrap(),
         );
+    for header in extra_headers {
+        resp = resp.with_header(header);
+    }
     let _ = req.respond(resp);
+}
+
+fn send_json(req: Request, status: u16, body: &impl Serialize) {
+    send_json_with_headers(req, status, body, Vec::new());
 }
 
 fn send_error(req: Request, status: u16, msg: impl Into<String>) {
@@ -846,10 +1029,6 @@ fn extract_text_content(val: &serde_json::Value) -> String {
     }
 }
 
-fn esc_special(s: &str) -> String {
-    s.replace("<|", "< |")
-}
-
 fn parse_reasoning_effort(val: Option<&str>) -> std::result::Result<Option<u32>, String> {
     match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         None | Some("none") | Some("off") => Ok(None),
@@ -864,87 +1043,252 @@ fn parse_reasoning_effort(val: Option<&str>) -> std::result::Result<Option<u32>,
     }
 }
 
-fn append_chat_messages(prompt: &mut String, messages: &[ChatMessage]) {
-    let mut call_id_to_name: HashMap<String, String> = HashMap::new();
+fn parse_reasoning_strength_value(
+    val: &serde_json::Value,
+) -> std::result::Result<Option<Option<u32>>, String> {
+    match val {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) => parse_reasoning_effort(Some(s)).map(Some),
+        serde_json::Value::Number(n) => match n.as_u64() {
+            Some(0) => Ok(Some(None)),
+            Some(8) => Ok(Some(Some(8))),
+            Some(32) => Ok(Some(Some(32))),
+            Some(256) => Ok(Some(Some(256))),
+            Some(512) => Ok(Some(Some(512))),
+            _ => Err(format!(
+                "Unsupported reasoning_strength '{}'. Expected one of: none, low, medium, high, xhigh (or 8, 32, 256, 512).",
+                val
+            )),
+        },
+        other => Err(format!(
+            "Unsupported reasoning_strength '{}'. Expected one of: none, low, medium, high, xhigh.",
+            other
+        )),
+    }
+}
 
+/// Resolve reasoning strength from OpenAI `reasoning_effort`, OpenRouter `reasoning.effort`,
+/// `chat_template_kwargs.reasoning_effort`, and `chat_template_kwargs.reasoning_strength`.
+/// Returns `Err` (HTTP 400) if multiple controls are provided and disagree.
+fn resolve_reasoning_strength(
+    req: &ChatCompletionRequest,
+) -> std::result::Result<Option<u32>, String> {
+    let mut controls: Vec<Option<u32>> = Vec::new();
+    if let Some(ref effort) = req.reasoning_effort {
+        controls.push(parse_reasoning_effort(Some(effort))?);
+    }
+    if let Some(ref effort) = req.reasoning.as_ref().and_then(|r| r.effort.as_ref()) {
+        controls.push(parse_reasoning_effort(Some(effort))?);
+    }
+    if let Some(ref kwargs) = req.chat_template_kwargs {
+        if let Some(ref effort) = kwargs.reasoning_effort {
+            controls.push(parse_reasoning_effort(Some(effort))?);
+        }
+        if let Some(ref strength_val) = kwargs.reasoning_strength {
+            if let Some(parsed) = parse_reasoning_strength_value(strength_val)? {
+                controls.push(parsed);
+            }
+        }
+    }
+    if let Some(&first) = controls.first() {
+        if controls[1..].iter().any(|&v| v != first) {
+            return Err("Conflicting reasoning effort controls".to_string());
+        }
+        Ok(first)
+    } else {
+        Ok(None)
+    }
+}
+
+fn extract_response_format_json_schema(
+    response_format: Option<&serde_json::Value>,
+) -> Option<&serde_json::Value> {
+    let rf = response_format?.as_object()?;
+    if rf.get("type").and_then(|v| v.as_str()) != Some("json_schema") {
+        return None;
+    }
+    let js = rf.get("json_schema")?.as_object()?;
+    let schema = js.get("schema")?;
+    if schema.is_object() {
+        Some(schema)
+    } else {
+        None
+    }
+}
+
+fn rewrite_reasoning_effort(s: &str) -> String {
+    let s = s
+        .replace("Reasoning effort", "Reasoning strength")
+        .replace("Reasoning Effort", "Reasoning Strength")
+        .replace("reasoning effort", "reasoning strength")
+        .replace("REASONING EFFORT", "REASONING STRENGTH");
+    let needle = "reasoning effort";
+    let lower = s.to_ascii_lowercase();
+    if !lower.contains(needle) {
+        return s;
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut last = 0;
+    for (idx, _) in lower.match_indices(needle) {
+        out.push_str(&s[last..idx]);
+        out.push_str("Reasoning strength");
+        last = idx + needle.len();
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
+fn build_tool_call_id_map(messages: &[ChatMessage]) -> HashMap<String, String> {
+    let mut call_id_to_name = HashMap::new();
     for msg in messages {
+        if let Some(calls) = msg.tool_calls.as_deref() {
+            for call in calls {
+                if !call.id.is_empty() && !call.function.name.is_empty() {
+                    call_id_to_name.insert(call.id.clone(), call.function.name.clone());
+                }
+            }
+        }
+    }
+    call_id_to_name
+}
+
+fn append_chat_messages(
+    prompt: &mut String,
+    messages: &[ChatMessage],
+    call_id_to_name: &HashMap<String, String>,
+) -> std::result::Result<(), String> {
+    for (idx, msg) in messages.iter().enumerate() {
+        let end_token = if messages
+            .get(idx + 1)
+            .map(|next| next.role.as_str())
+            == Some(msg.role.as_str())
+        {
+            "<|eom|>"
+        } else {
+            "<|eot|>"
+        };
         let raw_content = extract_text_content(&msg.content);
-        let body = esc_special(&raw_content);
+        let body = esc(&raw_content);
         match msg.role.as_str() {
             "system" | "developer" => {
-                prompt.push_str("<|start|>system<|message|>");
+                prompt.push_str("<|start|>");
+                prompt.push_str(msg.role.as_str());
+                prompt.push_str("<|message|>");
                 prompt.push_str(&body);
-                prompt.push_str("<|eot|>");
+                prompt.push_str(end_token);
             }
             "user" => {
                 prompt.push_str("<|start|>user<|message|>");
                 prompt.push_str(&body);
-                prompt.push_str("<|eot|>");
+                prompt.push_str(end_token);
             }
             "assistant" => {
-                if let Some(calls) = msg.tool_calls.as_deref().filter(|c| !c.is_empty()) {
+                let reasoning = msg
+                    .reasoning_content
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| msg.reasoning.as_deref().filter(|s| !s.is_empty()));
+                let calls = msg.tool_calls.as_deref().filter(|c| !c.is_empty());
+                if let Some(r) = reasoning {
+                    let r_end = if calls.is_none() && body.is_empty() {
+                        end_token
+                    } else {
+                        "<|eom|>"
+                    };
+                    prompt.push_str("<|start|>assistant to=self<|message|>");
+                    prompt.push_str(&esc(r));
+                    prompt.push_str(r_end);
+                }
+                if let Some(calls) = calls {
                     prompt.push_str(&format_assistant_tool_calls_turn(
                         &raw_content,
                         calls,
-                        &mut call_id_to_name,
+                        end_token,
                     ));
-                } else {
+                } else if !body.is_empty() || reasoning.is_none() {
                     prompt.push_str("<|start|>assistant to=user<|message|>");
                     prompt.push_str(&body);
-                    prompt.push_str("<|eot|>");
+                    prompt.push_str(end_token);
                 }
             }
             "tool" => {
-                prompt.push_str(&format_tool_output_turn(
+                let turn = format_tool_output_turn(
                     msg.name.as_deref(),
                     msg.tool_call_id.as_deref(),
                     &raw_content,
-                    &call_id_to_name,
-                ));
+                    call_id_to_name,
+                    end_token,
+                )?;
+                prompt.push_str(&turn);
             }
             other => {
                 prompt.push_str("<|start|>");
-                prompt.push_str(&esc_special(other));
+                prompt.push_str(&esc_header(other));
                 prompt.push_str("<|message|>");
                 prompt.push_str(&body);
-                prompt.push_str("<|eot|>");
+                prompt.push_str(end_token);
             }
         }
     }
+    Ok(())
 }
 
 /// Format OpenAI `messages[]` using Muse-Glimmer's native turn markers.
-/// When `reasoning_strength` is `Some(8|32|256|512)` or `tools` is non-empty, injects
-/// Meta's system header, optional reasoning strength, tool schemas, and recipient rules,
-/// and opens `<|start|>assistant` so the model routes to `to=self`, `to=<tool_name>`, or `to=user`.
-fn format_chat_prompt(
+/// When `reasoning_strength` is `Some(8|32|256|512)`, `tools` is non-empty, or `json_schema`
+/// is present, injects Meta's system header in exact `chat_template.jinja` order:
+/// Identity -> Knowledge cutoff -> Current date -> instructions -> tools -> response_format
+/// json_schema -> Reasoning strength -> Valid recipients.
+fn format_chat_prompt_with_date(
     messages: &[ChatMessage],
     reasoning_strength: Option<u32>,
     tools: &[ToolDefinition],
-) -> String {
+    json_schema: Option<&serde_json::Value>,
+    current_date: &str,
+) -> std::result::Result<String, String> {
+    let call_id_to_name = build_tool_call_id_map(messages);
     let mut prompt = String::from("<|begin_of_text|>");
 
-    if reasoning_strength.is_some() || !tools.is_empty() {
+    if reasoning_strength.is_some() || !tools.is_empty() || json_schema.is_some() {
         let mut sys_parts: Vec<String> = vec![
             "You are an open source large language model trained by Meta Superintelligence Labs"
                 .to_string(),
             "Knowledge cutoff: 2026-02-28.".to_string(),
         ];
+        if !current_date.is_empty() {
+            sys_parts.push(format!("Current date: {}.", current_date));
+        }
         let mut start_idx = 0usize;
+        let mut instructions: Option<String> = None;
         if let Some(first) = messages.first() {
             if first.role == "system" || first.role == "developer" {
-                let body = esc_special(&extract_text_content(&first.content));
-                if !body.is_empty() {
-                    sys_parts.push(body);
+                let rewritten =
+                    rewrite_reasoning_effort(&esc(&extract_text_content(&first.content)));
+                if !rewritten.is_empty() {
+                    sys_parts.push(rewritten.clone());
                 }
+                instructions = Some(rewritten);
                 start_idx = 1;
             }
         }
-        if let Some(strength) = reasoning_strength {
-            sys_parts.push(format!("Reasoning strength: {}.", strength));
-        }
         if !tools.is_empty() {
             sys_parts.push(render_tool_system_block(tools));
+        }
+        if let Some(schema) = json_schema {
+            if let Ok(schema_str) = serde_json::to_string(schema) {
+                sys_parts.push(format!(
+                    "In your final response to the user's latest message the output must adhere to the following json schema: {}",
+                    esc(&schema_str)
+                ));
+            }
+        }
+        if let Some(strength) = reasoning_strength {
+            let already_has = instructions
+                .as_deref()
+                .map(|s| s.to_ascii_lowercase().contains("reasoning strength:"))
+                .unwrap_or(false);
+            if !already_has {
+                sys_parts.push(format!("Reasoning strength: {}.", strength));
+            }
         }
         sys_parts.push(render_recipient_block(tools));
 
@@ -952,27 +1296,73 @@ fn format_chat_prompt(
         prompt.push_str(&sys_parts.join("\n\n"));
         prompt.push_str("<|eot|>");
 
-        append_chat_messages(&mut prompt, &messages[start_idx..]);
+        append_chat_messages(&mut prompt, &messages[start_idx..], &call_id_to_name)?;
         prompt.push_str("<|start|>assistant");
-        return prompt;
+        return Ok(prompt);
     }
 
-    append_chat_messages(&mut prompt, messages);
+    append_chat_messages(&mut prompt, messages, &call_id_to_name)?;
     prompt.push_str("<|start|>assistant to=user<|message|>");
-    prompt
+    Ok(prompt)
+}
+
+fn format_chat_prompt(
+    messages: &[ChatMessage],
+    reasoning_strength: Option<u32>,
+    tools: &[ToolDefinition],
+    json_schema: Option<&serde_json::Value>,
+) -> std::result::Result<String, String> {
+    format_chat_prompt_with_date(
+        messages,
+        reasoning_strength,
+        tools,
+        json_schema,
+        &current_utc_date(),
+    )
+}
+
+fn bind_http_server(host: &str, port: u16) -> Result<Server> {
+    let addr = format!("{}:{}", host, port);
+    Server::http(&addr).map_err(|e| {
+        let is_in_use = e
+            .downcast_ref::<io::Error>()
+            .map(|io_err| io_err.kind() == io::ErrorKind::AddrInUse)
+            .unwrap_or(false)
+            || e.to_string().to_ascii_lowercase().contains("address already in use");
+        if is_in_use {
+            let next_port = port.checked_add(1).unwrap_or(port.saturating_sub(1));
+            anyhow::anyhow!(
+                "Failed to bind HTTP server on {}: address already in use (EADDRINUSE).\n  \
+                 Hint: Another process is already listening on port {}. Stop it or pass `--port {}`.",
+                addr,
+                port,
+                next_port
+            )
+        } else {
+            anyhow::anyhow!("Failed to bind HTTP server on {}: {}", addr, e)
+        }
+    })
 }
 
 pub fn run_server(opts: ServeOptions) -> Result<()> {
+    // Bind TCP listener before loading model weights so EADDRINUSE fails immediately.
+    let addr = format!("{}:{}", opts.host, opts.port);
+    let server = bind_http_server(&opts.host, opts.port)?;
+
     let tok_cfg = load_token_config(&opts.target)?;
     let tokenizer = Arc::new(
         Tokenizer::from_file(opts.target.join("tokenizer.json"))
             .map_err(|e| anyhow::anyhow!("Failed to load tokenizer.json: {}", e))?,
     );
 
-    let effective_max_prompt = opts
-        .max_prompt_len
-        .min(opts.cache_cap.saturating_sub(opts.k_blk));
-    let request_limits = RequestLimits::new(opts.cache_cap, opts.k_blk, effective_max_prompt);
+    let request_limits = RequestLimits::new(
+        opts.cache_cap,
+        opts.k_blk,
+        opts.max_prompt_len,
+        opts.default_max_tokens,
+    );
+    let effective_max_prompt = request_limits.effective_max_prompt_tokens();
+    let model_id = Arc::new(opts.model_id.clone());
     let cfg = EngineConfig {
         target_dir: opts.target.clone(),
         draft_dir: opts.draft.clone(),
@@ -989,6 +1379,7 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
 
     let worker_tok = Arc::clone(&tokenizer);
     let worker_metrics = Arc::clone(&metrics);
+    let bos_token_id: Option<i32> = tok_cfg.bos_token_id.into();
     let eos_ids = tok_cfg.eos_token_ids.clone();
 
     // Dedicated GPU worker thread (CUDA context + captured graphs stay thread-local).
@@ -1043,12 +1434,22 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
             }
 
             let prompt_tokens = prompt_ids.len();
+            let prefill_start = Instant::now();
             match engine.prefill_slot_for_serve(b, &prompt_ids, eos_ids, max_tokens) {
                 Ok((tok0_opt, finish_opt)) => {
+                    let first_token_at = Instant::now();
                     metrics
                         .prompt_tokens_total
                         .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
-                    let ttft_us = arrived_at.elapsed().as_micros() as u64;
+                    let ttft_dur = arrived_at.elapsed();
+                    let ttft_us = ttft_dur.as_micros() as u64;
+                    let ttft_ms = ttft_dur.as_secs_f64() * 1000.0;
+                    let prefill_s = first_token_at.duration_since(prefill_start).as_secs_f64();
+                    let prefill_tok_s = if prefill_s > 0.0 {
+                        prompt_tokens as f64 / prefill_s
+                    } else {
+                        0.0
+                    };
                     metrics.ttft_us_sum.fetch_add(ttft_us, Ordering::Relaxed);
                     metrics.ttft_count.fetch_add(1, Ordering::Relaxed);
 
@@ -1057,10 +1458,16 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
                         emitted_u32: Vec::with_capacity(max_tokens.min(1024)),
                         prev_text: String::new(),
                         prev_reasoning: String::new(),
+                        latest_content: String::new(),
+                        latest_reasoning: String::new(),
+                        stop_hit: false,
                         emitted_tool_calls: 0,
                         stops,
                         parse_channels,
                         tools,
+                        ttft_ms,
+                        prefill_tok_s,
+                        first_token_at,
                         cancel: cancel.clone(),
                         tx,
                         guard: ActiveSlotGuard::acquire(cancel, Arc::clone(metrics)),
@@ -1075,6 +1482,7 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
                         }
                     }
                     if let Some(reason) = finish_opt {
+                        active.flush_pending();
                         active.mark_finished();
                         if !active.is_cancelled() {
                             metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
@@ -1082,10 +1490,12 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
                                 finish_reason: active.final_finish_reason(reason),
                                 prompt_tokens,
                                 completion_tokens: active.emitted_u32.len(),
+                                timings: active.finish_timings(),
                             });
                         }
                     } else if stopped_early {
                         engine.mark_slot_done(b);
+                        active.flush_pending();
                         active.mark_finished();
                         if !active.is_cancelled() {
                             metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
@@ -1093,6 +1503,7 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
                                 finish_reason: active.final_finish_reason("stop"),
                                 prompt_tokens,
                                 completion_tokens: active.emitted_u32.len(),
+                                timings: active.finish_timings(),
                             });
                         }
                     } else {
@@ -1183,14 +1594,17 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
 
                     for (b, reason) in outcome.finished {
                         if let Some(mut slot) = slots[b].take() {
+                            slot.flush_pending();
                             slot.mark_finished();
                             if !slot.is_cancelled() {
                                 worker_metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
                                 let final_reason = slot.final_finish_reason(reason);
+                                let timings = slot.finish_timings();
                                 let _ = slot.tx.send(TokenEvent::Finished {
                                     finish_reason: final_reason,
                                     prompt_tokens: slot.prompt_tokens,
                                     completion_tokens: slot.emitted_u32.len(),
+                                    timings,
                                 });
                             }
                         }
@@ -1213,9 +1627,6 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
     let (v_t, v_d, load_s) = ready_rx
         .recv()
         .context("GPU worker exited during startup")??;
-    let addr = format!("{}:{}", opts.host, opts.port);
-    let server = Server::http(&addr)
-        .map_err(|e| anyhow::anyhow!("Failed to bind HTTP server on {}: {}", addr, e))?;
 
     let mode = if opts.dspark_budget > 0 {
         format!("DSpark (B={}, K={}, T={})", opts.batch_size, opts.k_blk, opts.dspark_budget)
@@ -1240,8 +1651,11 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
         let tok = Arc::clone(&tokenizer);
         let ctr = Arc::clone(&req_counter);
         let met = Arc::clone(&metrics);
+        let mid = Arc::clone(&model_id);
         let limits = request_limits;
-        thread::spawn(move || handle_http_request(request, tx, tok, ctr, met, limits));
+        thread::spawn(move || {
+            handle_http_request(request, tx, tok, ctr, met, limits, mid, bos_token_id)
+        });
     }
 
     Ok(())
@@ -1276,9 +1690,12 @@ fn handle_http_request(
     counter: Arc<AtomicU64>,
     metrics: Arc<ServerMetrics>,
     limits: RequestLimits,
+    model_id: Arc<String>,
+    bos_token_id: Option<i32>,
 ) {
     let url = req.url().split('?').next().unwrap_or(req.url()).to_string();
     let method = req.method().clone();
+    let want_timings = request_wants_timings(req.headers());
 
     if method == Method::Options {
         let resp = Response::empty(StatusCode(204))
@@ -1328,7 +1745,7 @@ fn handle_http_request(
             &serde_json::json!({
                 "object": "list",
                 "data": [{
-                    "id": MODEL_ID,
+                    "id": model_id.as_str(),
                     "object": "model",
                     "created": unix_ts(),
                     "owned_by": "meta-models"
@@ -1392,7 +1809,7 @@ fn handle_http_request(
                     send_error(req, 400, "`max_tokens` must be >= 1");
                     return;
                 }
-                let reasoning_strength = match parse_reasoning_effort(parsed.reasoning_effort.as_deref()) {
+                let reasoning_strength = match resolve_reasoning_strength(&parsed) {
                     Ok(v) => v,
                     Err(msg) => {
                         metrics.requests_err.fetch_add(1, Ordering::Relaxed);
@@ -1408,16 +1825,32 @@ fn handle_http_request(
                         return;
                     }
                 };
+                let json_schema =
+                    extract_response_format_json_schema(parsed.response_format.as_ref());
                 let req_max_tok = parsed.max_completion_tokens.or(parsed.max_tokens);
                 let stops = parsed.stop.map(|s| s.into_vec()).unwrap_or_default();
                 let inc_usage = parsed.stream_options.map(|o| o.include_usage).unwrap_or(false);
-                let prompt = format_chat_prompt(&parsed.messages, reasoning_strength, &resolved_tools);
-                let parse_ch = reasoning_strength.is_some() || !resolved_tools.is_empty();
+                let prompt = match format_chat_prompt(
+                    &parsed.messages,
+                    reasoning_strength,
+                    &resolved_tools,
+                    json_schema,
+                ) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+                        send_error(req, 400, msg);
+                        return;
+                    }
+                };
+                let parse_ch = reasoning_strength.is_some()
+                    || !resolved_tools.is_empty()
+                    || json_schema.is_some();
                 (
-                    parsed.model.unwrap_or_else(|| MODEL_ID.to_string()),
+                    parsed.model.unwrap_or_else(|| (*model_id).clone()),
                     prompt,
                     req_max_tok,
-                    512usize,
+                    limits.default_max_tokens,
                     parsed.stream,
                     inc_usage,
                     stops,
@@ -1448,10 +1881,10 @@ fn handle_http_request(
                 let stops = parsed.stop.map(|s| s.into_vec()).unwrap_or_default();
                 let inc_usage = parsed.stream_options.map(|o| o.include_usage).unwrap_or(false);
                 (
-                    parsed.model.unwrap_or_else(|| MODEL_ID.to_string()),
+                    parsed.model.unwrap_or_else(|| (*model_id).clone()),
                     parsed.prompt,
                     parsed.max_tokens,
-                    256usize,
+                    limits.default_max_tokens,
                     parsed.stream,
                     inc_usage,
                     stops,
@@ -1491,7 +1924,14 @@ fn handle_http_request(
             return;
         }
     };
-    let prompt_ids: Vec<i32> = enc.get_ids().iter().map(|&id| id as i32).collect();
+    let mut prompt_ids: Vec<i32> = enc.get_ids().iter().map(|&id| id as i32).collect();
+    if !is_chat {
+        if let Some(bos) = bos_token_id {
+            if !prompt_ids.is_empty() && prompt_ids[0] != bos {
+                prompt_ids.insert(0, bos);
+            }
+        }
+    }
     let max_tokens = match validate_prompt_and_max_tokens(
         prompt_ids.len(),
         requested_max_tokens,
@@ -1647,6 +2087,7 @@ fn handle_http_request(
                             finish_reason,
                             prompt_tokens,
                             completion_tokens,
+                            timings: _,
                         } => {
                             let chunk = if is_chat {
                                 serde_json::json!({
@@ -1695,7 +2136,7 @@ fn handle_http_request(
                         }
                         TokenEvent::Error(msg) => {
                             let err = serde_json::json!({
-                                "error": { "message": msg, "type": "invalid_request_error" }
+                                "error": { "message": msg, "type": "server_error" }
                             });
                             let _ = sse_tx.send(format!("data: {}\n\n", err).into_bytes());
                             let _ = sse_tx.send(b"data: [DONE]\n\n".to_vec());
@@ -1745,6 +2186,7 @@ fn handle_http_request(
         let mut finish_reason = "stop";
         let mut prompt_tokens = 0usize;
         let mut completion_tokens = 0usize;
+        let mut req_timings: Option<RequestTimings> = None;
         let mut finished = false;
 
         while let Ok(ev) = tok_rx.recv() {
@@ -1756,16 +2198,18 @@ fn handle_http_request(
                     finish_reason: fr,
                     prompt_tokens: pt,
                     completion_tokens: ct,
+                    timings,
                 } => {
                     finish_reason = fr;
                     prompt_tokens = pt;
                     completion_tokens = ct;
+                    req_timings = Some(timings);
                     finished = true;
                     break;
                 }
                 TokenEvent::Error(msg) => {
                     req_guard.mark_completed();
-                    send_error(req, 400, msg);
+                    send_error(req, 500, msg);
                     return;
                 }
             }
@@ -1830,7 +2274,16 @@ fn handle_http_request(
                 }
             })
         };
-        send_json(req, 200, &resp_json);
+        let mut extra_headers = Vec::new();
+        if want_timings {
+            if let Some(timings) = req_timings {
+                let header_val = format_timings_header(timings);
+                if let Ok(hdr) = Header::from_bytes(&b"X-Muse-Timings"[..], header_val.as_bytes()) {
+                    extra_headers.push(hdr);
+                }
+            }
+        }
+        send_json_with_headers(req, 200, &resp_json, extra_headers);
         req_guard.mark_completed();
     }
 }
@@ -1855,6 +2308,9 @@ mod tests {
                     "required": ["location"]
                 })),
             },
+            name: None,
+            description: None,
+            tools: None,
         }]
     }
 
@@ -1863,14 +2319,15 @@ mod tests {
         let msgs = vec![ChatMessage {
             role: "user".to_string(),
             content: serde_json::json!("What is the weather in Tokyo?"),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
+            ..Default::default()
         }];
         let tools = sample_tools();
-        let prompt = format_chat_prompt(&msgs, None, &tools);
+        let prompt = format_chat_prompt_with_date(&msgs, None, &tools, None, "2026-04-01").unwrap();
+        assert!(prompt.contains("Current date: 2026-04-01."));
         assert!(prompt.contains("Here are the functions available in JSONSchema format:"));
-        assert!(prompt.contains("# Valid recipients: \"self\", \"commentary\", \"get_weather\", \"user\"."));
+        assert!(prompt.contains(
+            "# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., get_weather)\", \"user\"."
+        ));
         assert!(prompt.ends_with("<|start|>assistant"));
         assert!(!prompt.ends_with("to=user<|message|>"));
     }
@@ -1881,15 +2338,11 @@ mod tests {
             ChatMessage {
                 role: "user".to_string(),
                 content: serde_json::json!("Weather in Tokyo?"),
-                name: None,
-                tool_call_id: None,
-                tool_calls: None,
+                ..Default::default()
             },
             ChatMessage {
                 role: "assistant".to_string(),
                 content: serde_json::Value::Null,
-                name: None,
-                tool_call_id: None,
                 tool_calls: Some(vec![AssistantToolCall {
                     id: "call_0".to_string(),
                     call_type: "function".to_string(),
@@ -1898,18 +2351,210 @@ mod tests {
                         arguments: "{\"location\":\"Tokyo\"}".to_string(),
                     },
                 }]),
+                ..Default::default()
             },
             ChatMessage {
                 role: "tool".to_string(),
                 content: serde_json::json!("{\"temp_c\": 21}"),
-                name: None,
                 tool_call_id: Some("call_0".to_string()),
-                tool_calls: None,
+                ..Default::default()
             },
         ];
-        let prompt = format_chat_prompt(&msgs, None, &sample_tools());
+        let prompt =
+            format_chat_prompt_with_date(&msgs, None, &sample_tools(), None, "2026-04-01").unwrap();
         assert!(prompt.contains("<|start|>assistant to=get_weather<|message|><atem:function_calls>"));
         assert!(prompt.contains("<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\n{\"temp_c\": 21}\n</tool_output><|eot|>"));
+    }
+
+    #[test]
+    fn system_prompt_order_and_reasoning_effort_rewrite_dedup() {
+        let msgs = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: serde_json::json!("Be helpful. Reasoning effort: 64."),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: serde_json::json!("Hi"),
+                ..Default::default()
+            },
+        ];
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "answer": { "type": "string" } }
+        });
+        let prompt = format_chat_prompt_with_date(
+            &msgs,
+            Some(256),
+            &sample_tools(),
+            Some(&schema),
+            "2026-04-15",
+        )
+        .unwrap();
+
+        let p_id = prompt
+            .find("You are an open source large language model trained by Meta Superintelligence Labs")
+            .unwrap();
+        let p_cutoff = prompt.find("Knowledge cutoff: 2026-02-28.").unwrap();
+        let p_date = prompt.find("Current date: 2026-04-15.").unwrap();
+        let p_instr = prompt.find("Be helpful. Reasoning strength: 64.").unwrap();
+        let p_tools = prompt.find("// Function schemas").unwrap();
+        let p_schema = prompt
+            .find("In your final response to the user's latest message the output must adhere to the following json schema:")
+            .unwrap();
+        let p_recip = prompt.find("# Valid recipients:").unwrap();
+
+        assert!(p_id < p_cutoff);
+        assert!(p_cutoff < p_date);
+        assert!(p_date < p_instr);
+        assert!(p_instr < p_tools);
+        assert!(p_tools < p_schema);
+        assert!(p_schema < p_recip);
+        // Because instructions already contained `Reasoning strength:`, no duplicate `Reasoning strength: 256.` is appended.
+        assert!(!prompt.contains("Reasoning strength: 256."));
+
+        // Without pre-existing reasoning strength, Reasoning strength: 256. appears after json_schema and before Valid recipients.
+        let msgs2 = vec![
+            ChatMessage {
+                role: "developer".to_string(),
+                content: serde_json::json!("Always be concise."),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: serde_json::json!("Hi"),
+                ..Default::default()
+            },
+        ];
+        let prompt2 = format_chat_prompt_with_date(
+            &msgs2,
+            Some(256),
+            &sample_tools(),
+            Some(&schema),
+            "2026-04-15",
+        )
+        .unwrap();
+        let p2_schema = prompt2
+            .find("In your final response to the user's latest message the output must adhere to the following json schema:")
+            .unwrap();
+        let p2_strength = prompt2.find("Reasoning strength: 256.").unwrap();
+        let p2_recip = prompt2.find("# Valid recipients:").unwrap();
+        assert!(p2_schema < p2_strength);
+        assert!(p2_strength < p2_recip);
+    }
+
+    #[test]
+    fn reasoning_controls_accept_all_sources_and_reject_conflicts() {
+        let ok_openrouter: ChatCompletionRequest = serde_json::from_str(
+            r#"{"messages":[{"role":"user","content":"hi"}],"reasoning":{"effort":"high"}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_reasoning_strength(&ok_openrouter).unwrap(), Some(256));
+
+        let ok_kwargs: ChatCompletionRequest = serde_json::from_str(
+            r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"reasoning_effort":"xhigh","reasoning_strength":"xhigh"}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_reasoning_strength(&ok_kwargs).unwrap(), Some(512));
+
+        let ok_matching_all: ChatCompletionRequest = serde_json::from_str(
+            r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"medium","reasoning":{"effort":"medium"},"chat_template_kwargs":{"reasoning_strength":32}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_reasoning_strength(&ok_matching_all).unwrap(), Some(32));
+
+        let conflict_or: ChatCompletionRequest = serde_json::from_str(
+            r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"low","reasoning":{"effort":"high"}}"#,
+        )
+        .unwrap();
+        assert!(resolve_reasoning_strength(&conflict_or)
+            .unwrap_err()
+            .contains("Conflicting"));
+
+        let conflict_kwargs: ChatCompletionRequest = serde_json::from_str(
+            r#"{"messages":[{"role":"user","content":"hi"}],"reasoning":{"effort":"high"},"chat_template_kwargs":{"reasoning_strength":"low"}}"#,
+        )
+        .unwrap();
+        assert!(resolve_reasoning_strength(&conflict_kwargs)
+            .unwrap_err()
+            .contains("Conflicting"));
+    }
+
+    #[test]
+    fn multiturn_reasoning_replay_eom_developer_and_unresolvable_tool_error() {
+        let msgs = vec![
+            ChatMessage {
+                role: "user".to_string(),
+                content: serde_json::json!("Part 1"),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: serde_json::json!("Part 2"),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "developer".to_string(),
+                content: serde_json::json!("Mid-turn developer note"),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: serde_json::json!("Final answer"),
+                reasoning_content: Some("Step by step thinking".to_string()),
+                ..Default::default()
+            },
+        ];
+        let prompt = format_chat_prompt_with_date(&msgs, Some(8), &[], None, "2026-04-15").unwrap();
+        assert!(prompt.contains("<|start|>user<|message|>Part 1<|eom|><|start|>user<|message|>Part 2<|eot|>"));
+        assert!(prompt.contains("<|start|>developer<|message|>Mid-turn developer note<|eot|>"));
+        assert!(prompt.contains(
+            "<|start|>assistant to=self<|message|>Step by step thinking<|eom|><|start|>assistant to=user<|message|>Final answer<|eot|>"
+        ));
+
+        // Unresolvable tool message returns Err (mapped to HTTP 400).
+        let bad_tool_msgs = vec![
+            ChatMessage {
+                role: "user".to_string(),
+                content: serde_json::json!("Hi"),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                content: serde_json::json!("result"),
+                tool_call_id: Some("missing_call".to_string()),
+                ..Default::default()
+            },
+        ];
+        assert!(format_chat_prompt_with_date(&bad_tool_msgs, None, &[], None, "2026-04-15").is_err());
+    }
+
+    #[test]
+    fn civil_from_days_matches_known_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(11_017), (2000, 3, 1));
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(civil_from_days(20_512), (2026, 2, 28));
+    }
+
+    #[test]
+    fn timings_header_detection_and_formatting() {
+        let hdr_on = vec![Header::from_bytes(&b"x-muse-timings"[..], &b"1"[..]).unwrap()];
+        let hdr_off = vec![Header::from_bytes(&b"X-Muse-Timings"[..], &b"0"[..]).unwrap()];
+        assert!(request_wants_timings(&hdr_on));
+        assert!(!request_wants_timings(&hdr_off));
+        assert!(!request_wants_timings(&[]));
+
+        let formatted = format_timings_header(RequestTimings {
+            ttft_ms: 12.345,
+            prefill_tok_s: 4567.891,
+            decode_tok_s: 345.678,
+        });
+        let v: serde_json::Value = serde_json::from_str(&formatted).unwrap();
+        assert_eq!(v["ttft_ms"], serde_json::json!(12.35));
+        assert_eq!(v["prefill_tok_s"], serde_json::json!(4567.89));
+        assert_eq!(v["decode_tok_s"], serde_json::json!(345.68));
     }
 
     #[test]
@@ -1969,7 +2614,7 @@ mod tests {
 
     #[test]
     fn validate_prompt_and_max_tokens_prevents_kv_overflow() {
-        let limits = RequestLimits::new(2048, 8, 2040);
+        let limits = RequestLimits::new(2048, 8, 2040, 0);
 
         // Zero prompt tokens rejected.
         assert!(validate_prompt_and_max_tokens(0, Some(16), 512, limits).is_err());
@@ -2000,8 +2645,13 @@ mod tests {
             .expect("default max_tokens should clamp");
         assert_eq!(clamped_default, 28);
 
+        // Default max_tokens = 0 uses full remaining KV cache budget (cache_cap - prompt_tokens).
+        let full_budget = validate_prompt_and_max_tokens(500, None, 0, limits)
+            .expect("default_max_tokens=0 should use remaining budget");
+        assert_eq!(full_budget, 1548);
+
         // Smaller explicit max_prompt_len cap is respected.
-        let tight = RequestLimits::new(2048, 8, 128);
+        let tight = RequestLimits::new(2048, 8, 128, 0);
         assert!(validate_prompt_and_max_tokens(129, Some(16), 512, tight).is_err());
         assert_eq!(
             validate_prompt_and_max_tokens(128, Some(64), 512, tight).unwrap(),
@@ -2015,9 +2665,7 @@ mod tests {
         assert!(validate_chat_messages(&[ChatMessage {
             role: "   ".to_string(),
             content: serde_json::json!("hi"),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
+            ..Default::default()
         }])
         .is_err());
 
@@ -2185,5 +2833,150 @@ mod tests {
             |_, _, _| {},
         );
         assert!(!connected_after_drop);
+    }
+
+    fn make_test_slot(
+        stops: Vec<String>,
+        parse_channels: bool,
+    ) -> (ActiveSlot, mpsc::Receiver<TokenEvent>) {
+        let metrics = Arc::new(ServerMetrics::new(1));
+        let cancel = CancelToken::new();
+        let (tx, rx) = mpsc::channel();
+        let slot = ActiveSlot {
+            prompt_tokens: 1,
+            emitted_u32: Vec::new(),
+            prev_text: String::new(),
+            prev_reasoning: String::new(),
+            latest_content: String::new(),
+            latest_reasoning: String::new(),
+            stop_hit: false,
+            emitted_tool_calls: 0,
+            stops,
+            parse_channels,
+            tools: Vec::new(),
+            ttft_ms: 0.0,
+            prefill_tok_s: 0.0,
+            first_token_at: Instant::now(),
+            cancel: cancel.clone(),
+            tx,
+            guard: ActiveSlotGuard::acquire(cancel, metrics),
+        };
+        (slot, rx)
+    }
+
+    #[test]
+    fn multitoken_stop_string_holds_partial_prefix_and_never_leaks() {
+        let (mut slot, rx) = make_test_slot(vec!["END_HERE".to_string()], false);
+        assert!(slot.process_decoded_text("Hello END"));
+        assert!(!slot.process_decoded_text("Hello END_HERE"));
+        slot.flush_pending();
+
+        let emitted: String = rx
+            .try_iter()
+            .filter_map(|ev| match ev {
+                TokenEvent::Delta(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(emitted, "Hello ");
+
+        // Partial stop prefix at EOS is flushed cleanly when stop never completes.
+        let (mut slot_eos, rx_eos) = make_test_slot(vec!["END_HERE".to_string()], false);
+        assert!(slot_eos.process_decoded_text("Hello END"));
+        let before_flush: String = rx_eos
+            .try_iter()
+            .filter_map(|ev| match ev {
+                TokenEvent::Delta(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(before_flush, "Hello ");
+        slot_eos.flush_pending();
+        let after_flush: String = rx_eos
+            .try_iter()
+            .filter_map(|ev| match ev {
+                TokenEvent::Delta(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(after_flush, "END");
+    }
+
+    #[test]
+    fn earliest_stop_match_wins_regardless_of_list_order() {
+        let (mut slot, rx) = make_test_slot(vec!["SECOND".to_string(), "FIRST".to_string()], false);
+        assert!(!slot.process_decoded_text("hello FIRST middle SECOND"));
+        slot.flush_pending();
+
+        let emitted: String = rx
+            .try_iter()
+            .filter_map(|ev| match ev {
+                TokenEvent::Delta(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(emitted, "hello ");
+    }
+
+    #[test]
+    fn trailing_partial_angle_bracket_is_flushed_on_eos() {
+        let (mut slot, rx) = make_test_slot(Vec::new(), true);
+        assert!(slot.process_decoded_text(" to=user<|message|>x <"));
+
+        let before_flush: String = rx
+            .try_iter()
+            .filter_map(|ev| match ev {
+                TokenEvent::Delta(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(before_flush, "x ");
+
+        slot.flush_pending();
+        let after_flush: String = rx
+            .try_iter()
+            .filter_map(|ev| match ev {
+                TokenEvent::Delta(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(after_flush, "<");
+    }
+
+    #[test]
+    fn split_channels_uses_earliest_end_marker_and_reasoning_only_turn_uses_eot() {
+        let (_, content, _) =
+            split_thinking_channels(" to=user<|message|>first<|eot|>trailing<|eom|>", &[]);
+        assert_eq!(content, "first");
+
+        let msgs = vec![
+            ChatMessage {
+                role: "user".to_string(),
+                content: serde_json::json!("Think only"),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: serde_json::Value::Null,
+                reasoning_content: Some("Internal thought only".to_string()),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: serde_json::json!("Next"),
+                ..Default::default()
+            },
+        ];
+        let prompt =
+            format_chat_prompt_with_date(&msgs, Some(8), &[], None, "2026-04-15").unwrap();
+        assert!(prompt.contains(
+            "<|start|>assistant to=self<|message|>Internal thought only<|eot|><|start|>user<|message|>Next<|eot|>"
+        ));
+    }
+
+    #[test]
+    fn request_limits_zero_max_prompt_len_uses_full_kv_budget() {
+        let limits = RequestLimits::new(2048, 8, 0, 0);
+        assert_eq!(limits.effective_max_prompt_tokens(), 2040);
     }
 }
