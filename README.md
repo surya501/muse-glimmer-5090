@@ -29,7 +29,10 @@ Measured on a single **NVIDIA GeForce RTX 5090 (32 GiB GDDR7, Linux x86_64, CUDA
 
 | Operating Point | Mode | Batch (`B`) | Draft (`K`) | Verify Budget (`T`) | Mean Acc / Verified (Eff) | Avg Round (Draft / Verify / Ctx) | Aggregate Throughput | Per-Stream Speed |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| Single-Stream (`run`) | Fixed-K | 1 | 16 | 16 | 3.54 / 16.0 (22%) | 14.71 ms (2.05 / 12.51 / 0.15) | **240.9 tok/s** | **240.9 tok/s** |
+| Single-Stream Prose (`bench`) | Fixed-K | 1 | 16 | 16 | 1.89 / 16.0 (12%) | 15.19 ms (2.09 / 12.95 / 0.15) | **124.3 tok/s** | **124.3 tok/s** |
+| Single-Stream Reasoning (`bench`) | Fixed-K | 1 | 16 | 16 | 2.97 / 16.0 (19%) | 16.13 ms (2.18 / 13.80 / 0.15) | **183.8 tok/s** | **183.8 tok/s** |
+| Single-Stream Code (`run`) | Fixed-K | 1 | 16 | 16 | 3.54 / 16.0 (22%) | 14.71 ms (2.05 / 12.51 / 0.15) | **240.9 tok/s** | **240.9 tok/s** |
+| 4-Stream Code (`bench`) | DSpark | 4 | 16 | 48 | 3.94 / 13.59 (29%) | 16.70 ms (2.58 / 13.96 / 0.16) | **652.7 tok/s** | **163.2 tok/s** |
 | Small Batch (`bench`) | Fixed-K | 5 | 6 | 30 | 4.04 / 6.00 (67%) | 14.88 ms (2.11 / 12.61 / 0.16) | **1,176.3 tok/s** | **235.3 tok/s** |
 | Interactive (`bench`) | DSpark | 8 | 16 | 64 | 5.06 / 9.78 (52%) | 17.58 ms | **1,819.3 tok/s** | **227.4 tok/s** |
 | Balanced (`bench`) | DSpark | 16 | 16 | 128 | 4.99 / 10.42 (48%) | 20.60 ms | **2,684.7 tok/s** | **167.8 tok/s** |
