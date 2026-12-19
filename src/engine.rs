@@ -11,6 +11,7 @@ use std::ptr;
 use std::time::Instant;
 
 pub const SWA_WINDOW: i32 = 2048;
+#[allow(dead_code)]
 pub const CONV_GROUPS: i32 = (D_MODEL / 16) as i32;
 pub const CONV_PROJ_N: i32 = 1664;
 pub const SEL_RANK: i32 = 256;
@@ -22,9 +23,204 @@ pub const QK_SCALE: f32 = 3.87;
 pub const OUT_MUL: f32 = 0.19611613513818404;
 pub const SOFTCAP: f32 = 20.0;
 
+pub const W4A16_MAX_M: usize = 32;
+const W4A16_MAX_SPLIT_K: usize = 8;
+
+/// Runtime bitmask controlled by `MUSE_W4A16_MASK` for hybrid W4A16_NVFP4 routing (`M <= 32`).
+/// Defaults to `o_proj` enabled when `MUSE_W4A16_MASK` is unset; set `MUSE_W4A16_MASK=none`
+/// (or `""` / `0` / `off`) to disable all W4A16 routing and allocate zero extra VRAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct W4a16Mask {
+    pub o_proj: bool,
+    pub qkvg: bool,
+    pub draft_fc: bool,
+    pub draft_rest: bool,
+}
+
+impl Default for W4a16Mask {
+    fn default() -> Self {
+        Self {
+            o_proj: true,
+            qkvg: false,
+            draft_fc: false,
+            draft_rest: false,
+        }
+    }
+}
+
+impl W4a16Mask {
+    pub(crate) const fn off() -> Self {
+        Self {
+            o_proj: false,
+            qkvg: false,
+            draft_fc: false,
+            draft_rest: false,
+        }
+    }
+
+    pub(crate) fn from_env() -> Result<Self> {
+        let val = std::env::var("MUSE_W4A16_MASK").ok();
+        Self::parse(val.as_deref())
+    }
+
+    pub(crate) fn parse(spec: Option<&str>) -> Result<Self> {
+        let Some(spec) = spec else {
+            return Ok(Self::default());
+        };
+        let mut mask = Self::off();
+        for raw in spec.split(',') {
+            let tok = raw.trim().to_ascii_lowercase();
+            if tok.is_empty() {
+                continue;
+            }
+            match tok.as_str() {
+                "none" | "off" | "0" | "false" => {}
+                "o_proj" => mask.o_proj = true,
+                "qkvg" => mask.qkvg = true,
+                "draft_fc" => mask.draft_fc = true,
+                "draft_rest" => mask.draft_rest = true,
+                "meta" => {
+                    mask.o_proj = true;
+                    mask.qkvg = true;
+                    mask.draft_fc = true;
+                    mask.draft_rest = true;
+                }
+                other => bail!(
+                    "Unknown MUSE_W4A16_MASK token '{}' (expected comma-separated: o_proj, qkvg, draft_fc, draft_rest, meta, none, off, 0)",
+                    other
+                ),
+            }
+        }
+        Ok(mask)
+    }
+
+    #[inline]
+    pub(crate) fn any(self) -> bool {
+        self.o_proj || self.qkvg || self.draft_fc || self.draft_rest
+    }
+
+    pub(crate) fn format_active(self) -> String {
+        let mut parts = Vec::new();
+        if self.o_proj {
+            parts.push("o_proj");
+        }
+        if self.qkvg {
+            parts.push("qkvg");
+        }
+        if self.draft_fc {
+            parts.push("draft_fc");
+        }
+        if self.draft_rest {
+            parts.push("draft_rest");
+        }
+        if parts.is_empty() {
+            "off".to_string()
+        } else {
+            parts.join(",")
+        }
+    }
+
+    /// Maximum FP32 split-K partial-sum scratch bytes needed for the enabled projection classes.
+    /// Returns 0 when all flags are off.
+    pub(crate) fn max_splitk_scratch_bytes(self) -> usize {
+        if !self.any() {
+            return 0;
+        }
+        let mut max_n_sk = 0usize;
+        if self.o_proj {
+            max_n_sk = max_n_sk.max(D_MODEL * choose_w4a16_split_k(D_MODEL, Q_DIM) as usize);
+        }
+        if self.qkvg {
+            max_n_sk = max_n_sk.max(8704 * choose_w4a16_split_k(8704, D_MODEL) as usize);
+        }
+        if self.draft_fc {
+            max_n_sk = max_n_sk
+                .max(D_MODEL * choose_w4a16_split_k(D_MODEL, NUM_CAPTURE * D_MODEL) as usize);
+        }
+        if self.draft_rest {
+            max_n_sk = max_n_sk.max(6144 * choose_w4a16_split_k(6144, D_MODEL) as usize);
+            max_n_sk = max_n_sk.max(D_KV_DIM * choose_w4a16_split_k(D_KV_DIM, D_MODEL) as usize);
+            max_n_sk = max_n_sk.max(D_MODEL * choose_w4a16_split_k(D_MODEL, Q_DIM) as usize);
+            max_n_sk =
+                max_n_sk.max((2 * D_MLP) * choose_w4a16_split_k(2 * D_MLP, D_MODEL) as usize);
+            max_n_sk = max_n_sk.max(D_MODEL * choose_w4a16_split_k(D_MODEL, D_MLP) as usize);
+        }
+        W4A16_MAX_M * max_n_sk * std::mem::size_of::<f32>()
+    }
+}
+
+#[inline]
+pub(crate) fn choose_w4a16_split_k(n: usize, k: usize) -> i32 {
+    let total_steps = ((k / 128) + 1) / 2;
+    let target = if n >= 16384 {
+        2
+    } else if n <= 2048 || k >= 16384 {
+        8
+    } else {
+        4
+    };
+    target.min(W4A16_MAX_SPLIT_K).min(total_steps.max(1)).max(1) as i32
+}
+
 #[inline]
 fn align16(x: usize) -> usize {
     ((x + 15) / 16) * 16
+}
+
+/// Lossless power-of-two ring-buffer capacity for Target SWA layers.
+///
+/// Target Verify writes all `k_blk` speculative tokens `[pos .. pos + k_blk)` into
+/// `K_cache`/`V_cache` before attention reads `[pos - SWA_WINDOW + 1 .. pos]`, so the ring
+/// must hold at least `SWA_WINDOW + k_blk - 1` slots (rounded up to a power of two for
+/// bitmask indexing `pos & (cap - 1)`) to guarantee zero wrap-around overwrite within the
+/// active sliding window. Capped to `cache_cap`.
+#[inline]
+pub(crate) fn target_swa_cache_cap(cache_cap: usize, k_blk: usize) -> usize {
+    let min_ring = (SWA_WINDOW as usize)
+        .saturating_add(k_blk.saturating_sub(1))
+        .next_power_of_two();
+    cache_cap.min(min_ring)
+}
+
+/// Lossless power-of-two ring-buffer capacity for Draft SWA layers.
+///
+/// Draft attention reads historical context `[ctx_len - SWA_WINDOW .. ctx_len)` from
+/// `d_kcache`/`d_vcache` while keeping the active `k_blk` block in separate `K_blk`/`V_blk`
+/// buffers; accepted tokens are written only after attention completes. Thus `SWA_WINDOW`
+/// (2048) slots suffice whenever `k_blk <= SWA_WINDOW`. Capped to `cache_cap`.
+#[inline]
+pub(crate) fn draft_swa_cache_cap(cache_cap: usize, k_blk: usize) -> usize {
+    let min_ring = (SWA_WINDOW as usize).max(k_blk).next_power_of_two();
+    cache_cap.min(min_ring)
+}
+
+/// Per-layer KV cache slot capacity for a Target layer.
+#[inline]
+pub(crate) fn target_layer_cache_cap(is_swa: bool, cache_cap: usize, k_blk: usize) -> usize {
+    if is_swa {
+        target_swa_cache_cap(cache_cap, k_blk)
+    } else {
+        cache_cap
+    }
+}
+
+/// Total unaligned KV cache bytes across all Target (`n_t_global` Global + `n_t_swa` SWA, 2 KV
+/// heads) and Draft (`n_d_layers`, 8 KV heads) layers for `batch_size` streams.
+#[inline]
+pub(crate) fn kv_cache_total_bytes(
+    batch_size: usize,
+    cache_cap: usize,
+    k_blk: usize,
+    n_t_global: usize,
+    n_t_swa: usize,
+    n_d_layers: usize,
+) -> usize {
+    let t_swa_cap = target_swa_cache_cap(cache_cap, k_blk);
+    let d_swa_cap = draft_swa_cache_cap(cache_cap, k_blk);
+    let t_global_kv = batch_size * 2 * cache_cap * HEAD_DIM * 2;
+    let t_swa_kv = batch_size * 2 * t_swa_cap * HEAD_DIM * 2;
+    let d_kv = batch_size * 8 * d_swa_cap * HEAD_DIM * 2;
+    (2 * n_t_global) * t_global_kv + (2 * n_t_swa) * t_swa_kv + (2 * n_d_layers) * d_kv
 }
 
 /// Remaining writable KV-cache token slots starting at `pos`, capped to `k_blk`.
@@ -133,9 +329,9 @@ pub(crate) fn validate_kv_write_range(
             start_pos
         );
     }
-    let end = (start_pos as usize)
-        .checked_add(len)
-        .ok_or_else(|| anyhow::anyhow!("KV bounds error ({}): slot {} position overflow", ctx, slot))?;
+    let end = (start_pos as usize).checked_add(len).ok_or_else(|| {
+        anyhow::anyhow!("KV bounds error ({}): slot {} position overflow", ctx, slot)
+    })?;
     if end > cache_cap {
         bail!(
             "KV bounds error ({}): slot {} write [{}..{}) exceeds cache_cap {}",
@@ -195,6 +391,60 @@ pub struct Autotuned;
 pub struct Prefilled;
 pub struct Ready;
 
+fn cuda_graph_enabled_from_val(val: Option<&str>) -> bool {
+    match val {
+        None => true,
+        Some(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+    }
+}
+
+fn cuda_graph_enabled() -> bool {
+    let val = std::env::var("MUSE_CUDA_GRAPH").ok();
+    cuda_graph_enabled_from_val(val.as_deref())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GraphShapeKey {
+    b: usize,
+    k_blk: usize,
+    t_verify: usize,
+}
+
+struct GraphCache {
+    key: Option<GraphShapeKey>,
+    draft: Option<CudaGraphExec>,
+    verify: Option<CudaGraphExec>,
+    ctx: Option<CudaGraphExec>,
+}
+
+impl GraphCache {
+    fn empty() -> Self {
+        Self {
+            key: None,
+            draft: None,
+            verify: None,
+            ctx: None,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.draft = None;
+        self.verify = None;
+        self.ctx = None;
+        self.key = None;
+    }
+
+    #[inline]
+    fn ensure_key(&mut self, key: GraphShapeKey) {
+        if self.key != Some(key) {
+            self.invalidate();
+        }
+    }
+}
+
 struct EngineInner {
     b: usize,
     k_blk: usize,
@@ -203,6 +453,11 @@ struct EngineInner {
     t_verify: usize,
     max_m: usize,
     cache_cap: usize,
+    target_swa_cap: usize,
+    draft_swa_cap: usize,
+    sm_major: i32,
+    sm_minor: i32,
+    draft_kv_region_bytes: usize,
     load_s: f64,
     prefill_tokens: usize,
     prefill_ms: f64,
@@ -220,7 +475,6 @@ struct EngineInner {
 
     buf_x: DeviceBuf,
     buf_norm: DeviceBuf,
-    buf_conv: DeviceBuf,
     buf_q: DeviceBuf,
     buf_k: DeviceBuf,
     buf_v: DeviceBuf,
@@ -236,6 +490,11 @@ struct EngineInner {
     buf_sel_proj: DeviceBuf,
     buf_x_fp4: DeviceBuf,
     buf_x_scale_swz: DeviceBuf,
+
+    w4a16_mask: W4a16Mask,
+    buf_w4a16_splitk: Option<DeviceBuf>,
+    buf_w4a16_mlp_a: Option<DeviceBuf>,
+    buf_w4a16_conv: Option<DeviceBuf>,
 
     d_tok_ids: DeviceBuf,
     d_blk_ids: DeviceBuf,
@@ -254,12 +513,7 @@ struct EngineInner {
     d_ctx_req: DeviceBuf,
     d_ctx_pos: DeviceBuf,
 
-    g_draft: cudaGraph_t,
-    g_verify: cudaGraph_t,
-    g_ctx: cudaGraph_t,
-    exec_draft: cudaGraphExec_t,
-    exec_verify: cudaGraphExec_t,
-    exec_ctx: cudaGraphExec_t,
+    graphs: GraphCache,
 
     ev0: cudaEvent_t,
     ev1: cudaEvent_t,
@@ -275,19 +529,14 @@ struct EngineInner {
 impl Drop for EngineInner {
     fn drop(&mut self) {
         unsafe {
+            if !self.stream.is_null() {
+                let _ = cudaStreamSynchronize(self.stream);
+            }
+            // Destroy captured CUDA Graph executables before tearing down cuBLAS/stream.
+            self.graphs.invalidate();
             for ev in [self.ev0, self.ev1, self.ev2, self.ev3] {
                 if !ev.is_null() {
                     let _ = cudaEventDestroy(ev);
-                }
-            }
-            for exec in [self.exec_draft, self.exec_verify, self.exec_ctx] {
-                if !exec.is_null() {
-                    let _ = cudaGraphExecDestroy(exec);
-                }
-            }
-            for g in [self.g_draft, self.g_verify, self.g_ctx] {
-                if !g.is_null() {
-                    let _ = cudaGraphDestroy(g);
                 }
             }
             if !self.cublas.is_null() {
@@ -301,6 +550,18 @@ impl Drop for EngineInner {
 }
 
 impl EngineInner {
+    fn configure_draft_l2_persistence(&self) {
+        if let Some(first) = self.d_kcache.first() {
+            configure_l2_persistence(
+                self.stream,
+                self.sm_major,
+                self.sm_minor,
+                first.as_mut_ptr(),
+                self.draft_kv_region_bytes,
+            );
+        }
+    }
+
     fn quant_act(&self, x: *const c_void, m: usize, k: usize) -> Result<()> {
         let m_pad = align16(m);
         self.kernels.launch_quant_act(
@@ -311,6 +572,7 @@ impl EngineInner {
             m as i32,
             m_pad as i32,
             k as i32,
+            1.0,
         )
     }
 
@@ -333,6 +595,48 @@ impl EngineInner {
             n as i32,
             k as i32,
             self.stream,
+        )
+    }
+
+    fn linear_w4a16(
+        &self,
+        w_ptr: *const Nvfp4Weight,
+        x_bf16: *const c_void,
+        y_bf16: *mut c_void,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        debug_assert!(m <= W4A16_MAX_M);
+        let w = unsafe { &*w_ptr };
+        let s_swz = w
+            .s_swz
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("W4A16 split-K requires swizzled weight scales"))?;
+        let p_buf = self
+            .buf_w4a16_splitk
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("W4A16 split-K scratch buffer is not allocated"))?;
+        let split_k = choose_w4a16_split_k(n, k);
+        let total_elems = (m * n) as i32;
+        self.kernels.launch_w4a16_nvfp4_splitk_f32(
+            self.stream,
+            x_bf16,
+            w.w.as_ptr(),
+            s_swz.as_ptr(),
+            p_buf.as_mut_ptr(),
+            m as i32,
+            n as i32,
+            k as i32,
+            split_k,
+        )?;
+        self.kernels.launch_splitk_reduce_bf16(
+            self.stream,
+            p_buf.as_ptr(),
+            w.s2,
+            y_bf16,
+            total_elems,
+            split_k,
         )
     }
 
@@ -361,21 +665,38 @@ impl EngineInner {
                 self.max_m
             );
         }
+        // Draft attention only attends to the most recent `draft_swa_cap` context tokens;
+        // skipping older prefix rows avoids parallel ring-slot collisions when n_commit > draft_swa_cap.
+        let skip = n_commit.saturating_sub(self.draft_swa_cap);
+        let n_write = n_commit - skip;
+        let write_capture_off = capture_row_off + skip;
+        let write_start_pos = start_pos + skip as i32;
         let cap_src = self
             .buf_capture
-            .byte_ptr(capture_row_off * NUM_CAPTURE * D_MODEL * 2);
-        self.quant_act(cap_src, n_commit, NUM_CAPTURE * D_MODEL)?;
+            .byte_ptr(write_capture_off * NUM_CAPTURE * D_MODEL * 2);
         let d_fc_ptr = &self.weights.d_fc as *const Nvfp4Weight;
-        self.linear(
-            d_fc_ptr,
-            self.buf_delta.as_mut_ptr(),
-            n_commit,
-            D_MODEL,
-            NUM_CAPTURE * D_MODEL,
-        )?;
+        if self.w4a16_mask.draft_fc && n_write <= W4A16_MAX_M {
+            self.linear_w4a16(
+                d_fc_ptr,
+                cap_src,
+                self.buf_delta.as_mut_ptr(),
+                n_write,
+                D_MODEL,
+                NUM_CAPTURE * D_MODEL,
+            )?;
+        } else {
+            self.quant_act(cap_src, n_write, NUM_CAPTURE * D_MODEL)?;
+            self.linear(
+                d_fc_ptr,
+                self.buf_delta.as_mut_ptr(),
+                n_write,
+                D_MODEL,
+                NUM_CAPTURE * D_MODEL,
+            )?;
+        }
         self.kernels.launch_rmsnorm(
             self.stream,
-            n_commit as i32,
+            n_write as i32,
             self.buf_delta.as_ptr(),
             ptr::null_mut(),
             self.weights.d_hnorm.as_ptr(),
@@ -383,16 +704,50 @@ impl EngineInner {
             D_MODEL as i32,
             RMS_EPS,
         )?;
-        self.quant_act(self.buf_ctx_h.as_ptr(), n_commit, D_MODEL)?;
+        let use_w4a16_ctx_kv = self.w4a16_mask.draft_rest && n_write <= W4A16_MAX_M;
+        if !use_w4a16_ctx_kv {
+            self.quant_act(self.buf_ctx_h.as_ptr(), n_write, D_MODEL)?;
+        }
         for l in 0..D_LAYERS {
             let k_proj_ptr = &self.weights.d_layers[l].k_proj as *const Nvfp4Weight;
             let v_proj_ptr = &self.weights.d_layers[l].v_proj as *const Nvfp4Weight;
-            self.linear(k_proj_ptr, self.buf_k.as_mut_ptr(), n_commit, D_KV_DIM, D_MODEL)?;
-            self.linear(v_proj_ptr, self.buf_v.as_mut_ptr(), n_commit, D_KV_DIM, D_MODEL)?;
-            let req_byte_off = b * 8 * self.cache_cap * HEAD_DIM * 2;
+            if use_w4a16_ctx_kv {
+                self.linear_w4a16(
+                    k_proj_ptr,
+                    self.buf_ctx_h.as_ptr(),
+                    self.buf_k.as_mut_ptr(),
+                    n_write,
+                    D_KV_DIM,
+                    D_MODEL,
+                )?;
+                self.linear_w4a16(
+                    v_proj_ptr,
+                    self.buf_ctx_h.as_ptr(),
+                    self.buf_v.as_mut_ptr(),
+                    n_write,
+                    D_KV_DIM,
+                    D_MODEL,
+                )?;
+            } else {
+                self.linear(
+                    k_proj_ptr,
+                    self.buf_k.as_mut_ptr(),
+                    n_write,
+                    D_KV_DIM,
+                    D_MODEL,
+                )?;
+                self.linear(
+                    v_proj_ptr,
+                    self.buf_v.as_mut_ptr(),
+                    n_write,
+                    D_KV_DIM,
+                    D_MODEL,
+                )?;
+            }
+            let req_byte_off = b * 8 * self.draft_swa_cap * HEAD_DIM * 2;
             self.kernels.launch_qk_norm_rope(
                 self.stream,
-                (8, n_commit as u32, 1),
+                (8, n_write as u32, 1),
                 ptr::null_mut(),
                 self.buf_k.as_mut_ptr(),
                 self.buf_v.as_ptr(),
@@ -401,11 +756,11 @@ impl EngineInner {
                 self.d_kcache[l].byte_mut_ptr(req_byte_off),
                 self.d_vcache[l].byte_mut_ptr(req_byte_off),
                 ptr::null(),
-                start_pos,
-                n_commit as i32,
+                write_start_pos,
+                n_write as i32,
                 32,
                 8,
-                self.cache_cap as i32,
+                self.draft_swa_cap as i32,
                 0,
                 1,
                 RMS_EPS,
@@ -438,9 +793,10 @@ impl Engine<Init> {
                 cfg.batch_size
             );
         }
-        if !cfg.cache_cap.is_power_of_two() || cfg.cache_cap < 128 {
+        if !cfg.cache_cap.is_power_of_two() || cfg.cache_cap < 128 || cfg.cache_cap > (1usize << 30)
+        {
             bail!(
-                "Invalid configuration: cache_cap ({}) must be a power of two >= 128",
+                "Invalid configuration: cache_cap ({}) must be a power of two in [128, 2^30]",
                 cfg.cache_cap
             );
         }
@@ -476,7 +832,13 @@ impl Engine<Init> {
             let k = PtxKernels::load_for_sm(major, minor)?;
             Ok((k, tp.elapsed().as_secs_f64() * 1e3))
         });
-        let (weights, wt) = ModelWeights::load_timed(&cfg.target_dir, &cfg.draft_dir)?;
+        let (weights, wt) = match ModelWeights::load_timed(&cfg.target_dir, &cfg.draft_dir) {
+            Ok(res) => res,
+            Err(e) => {
+                let _ = ptx_handle.join();
+                return Err(e);
+            }
+        };
         let (kernels, ptx_ms) = ptx_handle
             .join()
             .map_err(|_| anyhow::anyhow!("PTX loader thread panicked"))??;
@@ -498,17 +860,36 @@ impl Engine<Init> {
             load_s * 1e3,
         );
 
-        // 4. Allocate Batched KV Caches from a single GPU slab (1 cudaMalloc instead of 114)
-        let t_kv_bytes = b * 2 * cache_cap * HEAD_DIM * 2;
-        let d_kv_bytes = b * 8 * cache_cap * HEAD_DIM * 2;
-        let kv_arena_bytes =
-            (2 * T_LAYERS) * DeviceArena::align_up(t_kv_bytes)
-            + (2 * D_LAYERS) * DeviceArena::align_up(d_kv_bytes);
+        // 4. Allocate Batched KV Caches from a single GPU slab (1 cudaMalloc instead of 114).
+        //    100% lossless SWA ring allocation:
+        //    - Global Target layers (13) keep full `cache_cap` (13 KiB/tok marginal).
+        //    - SWA Target layers (39) allocate only `target_swa_cap` (0 KiB/tok marginal past ring).
+        //    - Draft layers (5) allocate only `draft_swa_cap` (0 KiB/tok marginal past ring).
+        let target_swa_cap = target_swa_cache_cap(cache_cap, k_blk);
+        let draft_swa_cap = draft_swa_cache_cap(cache_cap, k_blk);
+        let t_global_kv_bytes = b * 2 * cache_cap * HEAD_DIM * 2;
+        let t_swa_kv_bytes = b * 2 * target_swa_cap * HEAD_DIM * 2;
+        let d_kv_bytes = b * 8 * draft_swa_cap * HEAD_DIM * 2;
+        let n_t_swa = weights.t_layers.iter().filter(|layer| layer.is_swa).count();
+        let n_t_global = T_LAYERS - n_t_swa;
+        let draft_kv_region_bytes = (2 * D_LAYERS) * DeviceArena::align_up(d_kv_bytes);
+        let kv_arena_bytes = (2 * n_t_global) * DeviceArena::align_up(t_global_kv_bytes)
+            + (2 * n_t_swa) * DeviceArena::align_up(t_swa_kv_bytes)
+            + draft_kv_region_bytes;
         let mut kv_arena = DeviceArena::new(kv_arena_bytes)?;
+        cuda_check(
+            unsafe { cudaMemset(kv_arena.base_ptr() as *mut c_void, 0, kv_arena_bytes) },
+            "zero kv arena",
+        )?;
 
         let mut t_kcache = Vec::with_capacity(T_LAYERS);
         let mut t_vcache = Vec::with_capacity(T_LAYERS);
-        for _ in 0..T_LAYERS {
+        for l in 0..T_LAYERS {
+            let t_kv_bytes = if weights.t_layers[l].is_swa {
+                t_swa_kv_bytes
+            } else {
+                t_global_kv_bytes
+            };
             t_kcache.push(kv_arena.suballoc(t_kv_bytes)?);
             t_vcache.push(kv_arena.suballoc(t_kv_bytes)?);
         }
@@ -529,7 +910,6 @@ impl Engine<Init> {
 
         let buf_x = DeviceBuf::alloc(max_m_pad * D_MODEL * 2)?;
         let buf_norm = DeviceBuf::alloc(max_m_pad * D_MODEL * 2)?;
-        let buf_conv = DeviceBuf::alloc(max_m_pad * D_MODEL * 2)?;
         let buf_q = DeviceBuf::alloc(max_m_pad * Q_DIM * 2)?;
         let buf_k = DeviceBuf::alloc(max_m_pad * D_KV_DIM * 2)?;
         let buf_v = DeviceBuf::alloc(max_m_pad * D_KV_DIM * 2)?;
@@ -546,6 +926,39 @@ impl Engine<Init> {
         // Zero-initialize NVFP4 quantized buffers so padded rows never carry NaN/garbage
         let buf_x_fp4 = DeviceBuf::alloc_zeroed(max_m_pad * (NUM_CAPTURE * D_MODEL / 2))?;
         let buf_x_scale_swz = DeviceBuf::alloc_zeroed(max_m_swz * max_s_swz)?;
+
+        // Optional W4A16_NVFP4 split-K scratch buffers (allocated only when mask is enabled)
+        let w4a16_mask = W4a16Mask::from_env()?;
+        let w4a16_splitk_bytes = w4a16_mask.max_splitk_scratch_bytes();
+        let buf_w4a16_splitk = if w4a16_splitk_bytes > 0 {
+            Some(DeviceBuf::alloc(w4a16_splitk_bytes)?)
+        } else {
+            None
+        };
+        let buf_w4a16_mlp_a = if w4a16_mask.draft_rest {
+            Some(DeviceBuf::alloc(W4A16_MAX_M * D_MLP * 2)?)
+        } else {
+            None
+        };
+        let buf_w4a16_conv = if w4a16_mask.draft_rest {
+            Some(DeviceBuf::alloc(W4A16_MAX_M * D_MODEL * 2)?)
+        } else {
+            None
+        };
+        if w4a16_mask.any() {
+            let extra_bytes = w4a16_splitk_bytes
+                + if w4a16_mask.draft_rest {
+                    W4A16_MAX_M * (D_MLP + D_MODEL) * 2
+                } else {
+                    0
+                };
+            eprintln!(
+                "[w4a16] MUSE_W4A16_MASK={} (max_m={}, scratch={:.2} MiB)",
+                w4a16_mask.format_active(),
+                W4A16_MAX_M,
+                extra_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
 
         let d_tok_ids = DeviceBuf::alloc(max_m_pad * 4)?;
         let init_blk_ids = vec![MASK_TOK_ID; m_batch];
@@ -571,7 +984,10 @@ impl Engine<Init> {
         cuda_check(unsafe { cudaStreamCreate(&mut stream) }, "cudaStreamCreate")?;
         let mut cublas: cublasHandle_t = ptr::null_mut();
         cublas_check(unsafe { cublasCreate_v2(&mut cublas) }, "cublasCreate")?;
-        cublas_check(unsafe { cublasSetStream_v2(cublas, stream) }, "cublasSetStream")?;
+        cublas_check(
+            unsafe { cublasSetStream_v2(cublas, stream) },
+            "cublasSetStream",
+        )?;
         let lt = CublasLtNvfp4Engine::new()?;
 
         let mut ev0: cudaEvent_t = ptr::null_mut();
@@ -592,6 +1008,11 @@ impl Engine<Init> {
                 t_verify,
                 max_m,
                 cache_cap,
+                target_swa_cap,
+                draft_swa_cap,
+                sm_major: major,
+                sm_minor: minor,
+                draft_kv_region_bytes,
                 load_s,
                 prefill_tokens: 0,
                 prefill_ms: 0.0,
@@ -606,7 +1027,6 @@ impl Engine<Init> {
                 d_vcache,
                 buf_x,
                 buf_norm,
-                buf_conv,
                 buf_q,
                 buf_k,
                 buf_v,
@@ -622,6 +1042,10 @@ impl Engine<Init> {
                 buf_sel_proj,
                 buf_x_fp4,
                 buf_x_scale_swz,
+                w4a16_mask,
+                buf_w4a16_splitk,
+                buf_w4a16_mlp_a,
+                buf_w4a16_conv,
                 d_tok_ids,
                 d_blk_ids,
                 d_pos_per_req,
@@ -638,12 +1062,7 @@ impl Engine<Init> {
                 d_rag_pos,
                 d_ctx_req,
                 d_ctx_pos,
-                g_draft: ptr::null_mut(),
-                g_verify: ptr::null_mut(),
-                g_ctx: ptr::null_mut(),
-                exec_draft: ptr::null_mut(),
-                exec_verify: ptr::null_mut(),
-                exec_ctx: ptr::null_mut(),
+                graphs: GraphCache::empty(),
                 ev0,
                 ev1,
                 ev2,
@@ -676,12 +1095,24 @@ impl Engine<Init> {
         let txs = self.inner.buf_x_scale_swz.as_ptr();
         let stream = self.inner.stream;
 
-        let w_qkvg: Vec<&Nvfp4Weight> = (0..8).map(|l| &self.inner.weights.t_layers[l].qkvg_proj).collect();
-        let w_o: Vec<&Nvfp4Weight> = (0..8).map(|l| &self.inner.weights.t_layers[l].o_proj).collect();
-        let w_gu: Vec<&Nvfp4Weight> = (0..8).map(|l| &self.inner.weights.t_layers[l].mlp_gu_proj).collect();
-        let w_md: Vec<&Nvfp4Weight> = (0..8).map(|l| &self.inner.weights.t_layers[l].mlp_down).collect();
-        let w_dqkv: Vec<&Nvfp4Weight> = (0..D_LAYERS).map(|l| &self.inner.weights.d_layers[l].qkv_proj).collect();
-        let w_dk: Vec<&Nvfp4Weight> = (0..D_LAYERS).map(|l| &self.inner.weights.d_layers[l].k_proj).collect();
+        let w_qkvg: Vec<&Nvfp4Weight> = (0..8)
+            .map(|l| &self.inner.weights.t_layers[l].qkvg_proj)
+            .collect();
+        let w_o: Vec<&Nvfp4Weight> = (0..8)
+            .map(|l| &self.inner.weights.t_layers[l].o_proj)
+            .collect();
+        let w_gu: Vec<&Nvfp4Weight> = (0..8)
+            .map(|l| &self.inner.weights.t_layers[l].mlp_gu_proj)
+            .collect();
+        let w_md: Vec<&Nvfp4Weight> = (0..8)
+            .map(|l| &self.inner.weights.t_layers[l].mlp_down)
+            .collect();
+        let w_dqkv: Vec<&Nvfp4Weight> = (0..D_LAYERS)
+            .map(|l| &self.inner.weights.d_layers[l].qkv_proj)
+            .collect();
+        let w_dk: Vec<&Nvfp4Weight> = (0..D_LAYERS)
+            .map(|l| &self.inner.weights.d_layers[l].k_proj)
+            .collect();
         let w_fc = [&self.inner.weights.d_fc];
         let w_lm = [&self.inner.weights.lm_head_w];
 
@@ -691,19 +1122,127 @@ impl Engine<Init> {
         let logits_y = self.inner.buf_logits.as_mut_ptr();
         let k_y = self.inner.buf_k.as_mut_ptr();
 
-        self.inner.lt.tune_plan(m_draft_pad, 6144, D_MODEL as i32, &w_dqkv, tx, txs, qkvg_y, stream)?;
-        self.inner.lt.tune_plan(m_draft_pad, D_MODEL as i32, Q_DIM as i32, &w_o, tx, txs, delta_y, stream)?;
-        self.inner.lt.tune_plan(m_draft_pad, (2 * D_MLP) as i32, D_MODEL as i32, &w_gu, tx, txs, mlp_gu_y, stream)?;
-        self.inner.lt.tune_plan(m_draft_pad, D_MODEL as i32, D_MLP as i32, &w_md, tx, txs, delta_y, stream)?;
-        self.inner.lt.tune_plan(m_draft_pad, VOCAB_SIZE as i32, D_MODEL as i32, &w_lm, tx, txs, logits_y, stream)?;
+        self.inner.lt.tune_plan(
+            m_draft_pad,
+            6144,
+            D_MODEL as i32,
+            &w_dqkv,
+            tx,
+            txs,
+            qkvg_y,
+            stream,
+        )?;
+        self.inner.lt.tune_plan(
+            m_draft_pad,
+            D_MODEL as i32,
+            Q_DIM as i32,
+            &w_o,
+            tx,
+            txs,
+            delta_y,
+            stream,
+        )?;
+        self.inner.lt.tune_plan(
+            m_draft_pad,
+            (2 * D_MLP) as i32,
+            D_MODEL as i32,
+            &w_gu,
+            tx,
+            txs,
+            mlp_gu_y,
+            stream,
+        )?;
+        self.inner.lt.tune_plan(
+            m_draft_pad,
+            D_MODEL as i32,
+            D_MLP as i32,
+            &w_md,
+            tx,
+            txs,
+            delta_y,
+            stream,
+        )?;
+        self.inner.lt.tune_plan(
+            m_draft_pad,
+            VOCAB_SIZE as i32,
+            D_MODEL as i32,
+            &w_lm,
+            tx,
+            txs,
+            logits_y,
+            stream,
+        )?;
 
-        self.inner.lt.tune_plan(m_ver_pad, 8704, D_MODEL as i32, &w_qkvg, tx, txs, qkvg_y, stream)?;
-        self.inner.lt.tune_plan(m_ver_pad, D_MODEL as i32, Q_DIM as i32, &w_o, tx, txs, delta_y, stream)?;
-        self.inner.lt.tune_plan(m_ver_pad, (2 * D_MLP) as i32, D_MODEL as i32, &w_gu, tx, txs, mlp_gu_y, stream)?;
-        self.inner.lt.tune_plan(m_ver_pad, D_MODEL as i32, D_MLP as i32, &w_md, tx, txs, delta_y, stream)?;
-        self.inner.lt.tune_plan(m_ver_pad, VOCAB_SIZE as i32, D_MODEL as i32, &w_lm, tx, txs, logits_y, stream)?;
-        self.inner.lt.tune_plan(m_ver_pad, D_MODEL as i32, (NUM_CAPTURE * D_MODEL) as i32, &w_fc, tx, txs, delta_y, stream)?;
-        self.inner.lt.tune_plan(m_ver_pad, D_KV_DIM as i32, D_MODEL as i32, &w_dk, tx, txs, k_y, stream)?;
+        self.inner.lt.tune_plan(
+            m_ver_pad,
+            8704,
+            D_MODEL as i32,
+            &w_qkvg,
+            tx,
+            txs,
+            qkvg_y,
+            stream,
+        )?;
+        self.inner.lt.tune_plan(
+            m_ver_pad,
+            D_MODEL as i32,
+            Q_DIM as i32,
+            &w_o,
+            tx,
+            txs,
+            delta_y,
+            stream,
+        )?;
+        self.inner.lt.tune_plan(
+            m_ver_pad,
+            (2 * D_MLP) as i32,
+            D_MODEL as i32,
+            &w_gu,
+            tx,
+            txs,
+            mlp_gu_y,
+            stream,
+        )?;
+        self.inner.lt.tune_plan(
+            m_ver_pad,
+            D_MODEL as i32,
+            D_MLP as i32,
+            &w_md,
+            tx,
+            txs,
+            delta_y,
+            stream,
+        )?;
+        self.inner.lt.tune_plan(
+            m_ver_pad,
+            VOCAB_SIZE as i32,
+            D_MODEL as i32,
+            &w_lm,
+            tx,
+            txs,
+            logits_y,
+            stream,
+        )?;
+        self.inner.lt.tune_plan(
+            m_ver_pad,
+            D_MODEL as i32,
+            (NUM_CAPTURE * D_MODEL) as i32,
+            &w_fc,
+            tx,
+            txs,
+            delta_y,
+            stream,
+        )?;
+        self.inner.lt.tune_plan(
+            m_ver_pad,
+            D_KV_DIM as i32,
+            D_MODEL as i32,
+            &w_dk,
+            tx,
+            txs,
+            k_y,
+            stream,
+        )?;
 
         Ok(Engine {
             inner: self.inner,
@@ -775,10 +1314,13 @@ impl EngineInner {
             RMS_EPS,
             1.0,
         )?;
-        self.quant_act(self.buf_norm.as_ptr(), p, D_MODEL)?;
+        let use_w4a16_qkvg = self.w4a16_mask.qkvg && p <= W4A16_MAX_M;
+        let use_w4a16_o = self.w4a16_mask.o_proj && p <= W4A16_MAX_M;
+        if !use_w4a16_qkvg {
+            self.quant_act(self.buf_norm.as_ptr(), p, D_MODEL)?;
+        }
 
         let mut cap_idx = 0usize;
-        let t_req_byte_off = b * 2 * cache_cap * HEAD_DIM * 2;
         for l in 0..T_LAYERS {
             if cap_idx < NUM_CAPTURE && l == CAPTURE_IDS[cap_idx] {
                 cuda_check(
@@ -800,6 +1342,12 @@ impl EngineInner {
             }
 
             let is_swa = self.weights.t_layers[l].is_swa;
+            let layer_cap = if is_swa {
+                self.target_swa_cap
+            } else {
+                cache_cap
+            };
+            let t_req_byte_off = b * 2 * layer_cap * HEAD_DIM * 2;
             let s_v_ratio = self.weights.t_layers[l].s_v_ratio;
             let s_gate_ratio = self.weights.t_layers[l].s_gate_ratio;
             let s_up_ratio = self.weights.t_layers[l].s_up_ratio;
@@ -809,41 +1357,78 @@ impl EngineInner {
             let gu_ptr = &self.weights.t_layers[l].mlp_gu_proj as *const Nvfp4Weight;
             let md_ptr = &self.weights.t_layers[l].mlp_down as *const Nvfp4Weight;
 
-            self.linear(qkvg_ptr, self.buf_qkvg.as_mut_ptr(), p, 8704, D_MODEL)?;
-            self.kernels.launch_target_fused_qkvg_rope_write(
-                stream,
-                self.buf_qkvg.as_ptr(),
-                self.buf_q.as_mut_ptr(),
-                self.buf_gate.as_mut_ptr(),
-                self.t_kcache[l].byte_mut_ptr(t_req_byte_off),
-                self.t_vcache[l].byte_mut_ptr(t_req_byte_off),
-                ptr::null(),
-                0,
-                p as i32,
-                cache_cap as i32,
-                if is_swa { 1 } else { 0 },
-                QK_SCALE,
-                s_v_ratio,
-                s_gate_ratio,
-                RMS_EPS,
-                ROPE_THETA,
-            )?;
-            self.kernels.launch_target_causal_gqa_gated(
-                stream,
-                p as i32,
-                self.buf_q.as_ptr(),
-                self.t_kcache[l].byte_ptr(t_req_byte_off),
-                self.t_vcache[l].byte_ptr(t_req_byte_off),
-                self.buf_gate.as_ptr(),
-                self.buf_attn_o.as_mut_ptr(),
-                ptr::null(),
-                0,
-                p as i32,
-                cache_cap as i32,
-                if is_swa { SWA_WINDOW } else { 0 },
-            )?;
-            self.quant_act(self.buf_attn_o.as_ptr(), p, Q_DIM)?;
-            self.linear(o_ptr, self.buf_delta.as_mut_ptr(), p, D_MODEL, Q_DIM)?;
+            if use_w4a16_qkvg {
+                self.linear_w4a16(
+                    qkvg_ptr,
+                    self.buf_norm.as_ptr(),
+                    self.buf_qkvg.as_mut_ptr(),
+                    p,
+                    8704,
+                    D_MODEL,
+                )?;
+            } else {
+                self.linear(qkvg_ptr, self.buf_qkvg.as_mut_ptr(), p, 8704, D_MODEL)?;
+            }
+            // If a prefill prompt exceeds an SWA layer's ring capacity, chunk KV write + attention
+            // so later tokens never overwrite ring slots still needed by earlier tokens in the window.
+            let max_chunk = if is_swa && p > layer_cap {
+                layer_cap
+                    .saturating_sub(SWA_WINDOW as usize)
+                    .saturating_add(1)
+                    .max(1)
+            } else {
+                p
+            };
+            let mut off = 0usize;
+            while off < p {
+                let chunk = (p - off).min(max_chunk);
+                self.kernels.launch_target_fused_qkvg_rope_write(
+                    stream,
+                    self.buf_qkvg.byte_ptr(off * 8704 * 2),
+                    self.buf_q.as_mut_ptr(),
+                    self.buf_gate.as_mut_ptr(),
+                    self.t_kcache[l].byte_mut_ptr(t_req_byte_off),
+                    self.t_vcache[l].byte_mut_ptr(t_req_byte_off),
+                    ptr::null(),
+                    off as i32,
+                    chunk as i32,
+                    layer_cap as i32,
+                    if is_swa { 1 } else { 0 },
+                    QK_SCALE,
+                    s_v_ratio,
+                    s_gate_ratio,
+                    RMS_EPS,
+                    ROPE_THETA,
+                )?;
+                self.kernels.launch_target_causal_gqa_gated(
+                    stream,
+                    chunk as i32,
+                    self.buf_q.as_ptr(),
+                    self.t_kcache[l].byte_ptr(t_req_byte_off),
+                    self.t_vcache[l].byte_ptr(t_req_byte_off),
+                    self.buf_gate.as_ptr(),
+                    self.buf_attn_o.byte_mut_ptr(off * Q_DIM * 2),
+                    ptr::null(),
+                    off as i32,
+                    chunk as i32,
+                    layer_cap as i32,
+                    if is_swa { SWA_WINDOW } else { 0 },
+                )?;
+                off += chunk;
+            }
+            if use_w4a16_o {
+                self.linear_w4a16(
+                    o_ptr,
+                    self.buf_attn_o.as_ptr(),
+                    self.buf_delta.as_mut_ptr(),
+                    p,
+                    D_MODEL,
+                    Q_DIM,
+                )?;
+            } else {
+                self.quant_act(self.buf_attn_o.as_ptr(), p, Q_DIM)?;
+                self.linear(o_ptr, self.buf_delta.as_mut_ptr(), p, D_MODEL, Q_DIM)?;
+            }
             self.kernels.launch_target_fused_post_pre_quant(
                 stream,
                 self.buf_delta.as_ptr(),
@@ -857,6 +1442,7 @@ impl EngineInner {
                 POST_EPS,
                 RMS_EPS,
                 1.0,
+                1.0 / self.weights.t_layers[l].mlp_gu_proj.x_s2,
             )?;
             self.linear(gu_ptr, self.buf_mlp_gu.as_mut_ptr(), p, 2 * D_MLP, D_MODEL)?;
             self.kernels.launch_silu_mul_quant(
@@ -869,24 +1455,41 @@ impl EngineInner {
                 p as i32,
                 p_pad as i32,
                 D_MLP as i32,
+                1.0 / self.weights.t_layers[l].mlp_down.x_s2,
             )?;
             self.linear(md_ptr, self.buf_delta.as_mut_ptr(), p, D_MODEL, D_MLP)?;
 
             if l + 1 < T_LAYERS {
-                self.kernels.launch_target_fused_post_pre_quant(
-                    stream,
-                    self.buf_delta.as_ptr(),
-                    self.weights.t_layers[l].post_ffn_ln.as_ptr(),
-                    self.buf_x.as_mut_ptr(),
-                    self.weights.t_layers[l + 1].input_ln.as_ptr(),
-                    self.buf_x_fp4.as_mut_ptr(),
-                    self.buf_x_scale_swz.as_mut_ptr(),
-                    p as i32,
-                    p_pad as i32,
-                    POST_EPS,
-                    RMS_EPS,
-                    1.0,
-                )?;
+                if use_w4a16_qkvg {
+                    self.kernels.launch_target_fused_post_pre_bf16(
+                        stream,
+                        self.buf_delta.as_ptr(),
+                        self.weights.t_layers[l].post_ffn_ln.as_ptr(),
+                        self.buf_x.as_mut_ptr(),
+                        self.weights.t_layers[l + 1].input_ln.as_ptr(),
+                        self.buf_norm.as_mut_ptr(),
+                        p as i32,
+                        POST_EPS,
+                        RMS_EPS,
+                        1.0,
+                    )?;
+                } else {
+                    self.kernels.launch_target_fused_post_pre_quant(
+                        stream,
+                        self.buf_delta.as_ptr(),
+                        self.weights.t_layers[l].post_ffn_ln.as_ptr(),
+                        self.buf_x.as_mut_ptr(),
+                        self.weights.t_layers[l + 1].input_ln.as_ptr(),
+                        self.buf_x_fp4.as_mut_ptr(),
+                        self.buf_x_scale_swz.as_mut_ptr(),
+                        p as i32,
+                        p_pad as i32,
+                        POST_EPS,
+                        RMS_EPS,
+                        1.0,
+                        1.0 / self.weights.t_layers[l + 1].qkvg_proj.x_s2,
+                    )?;
+                }
             } else {
                 self.kernels.launch_post_norm_res_add(
                     stream,
@@ -993,7 +1596,8 @@ impl Engine<Autotuned> {
         let mut pre_toks = 0usize;
         for (b, prompt) in prompts.iter().enumerate() {
             pre_toks += prompt.len();
-            self.inner.prefill_slot(b, prompt, eos_ids, max_new_tokens)?;
+            self.inner
+                .prefill_slot(b, prompt, eos_ids, max_new_tokens)?;
         }
         self.inner.prefill_tokens = pre_toks;
         self.inner.prefill_ms = t_pre0.elapsed().as_secs_f64() * 1e3;
@@ -1005,552 +1609,883 @@ impl Engine<Autotuned> {
     }
 }
 
-impl Engine<Prefilled> {
-    /// Capture CUDA Graphs for Draft (5L + selector), Target Verify (52L), and Batched Ctx KV.
-    pub fn capture_graphs(mut self) -> Result<Engine<Ready>> {
-        let stream = self.inner.stream;
-        let b = self.inner.b as i32;
-        let k_blk = self.inner.k_blk as i32;
-        let m_batch = self.inner.m_batch;
-        let m_pad = align16(m_batch);
-        let t_verify = self.inner.t_verify;
-        let t_pad = align16(t_verify);
-        let cache_cap = self.inner.cache_cap as i32;
-        let use_dspark = self.inner.use_dspark;
+impl EngineInner {
+    #[inline]
+    fn graph_shape_key(&self) -> GraphShapeKey {
+        GraphShapeKey {
+            b: self.b,
+            k_blk: self.k_blk,
+            t_verify: self.t_verify,
+        }
+    }
 
-        // 1. Draft CUDA Graph
-        cuda_check(
-            unsafe { cudaStreamBeginCapture(stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL) },
-            "begin capture draft",
+    /// Warm up cuBLAS BF16 GEMM internal state on transient scratch buffers before stream capture
+    /// so lazy handle/workspace initialization never occurs inside a capture region.
+    fn warmup_cublas_for_capture(&self) -> Result<()> {
+        let m_batch = self.m_batch as i32;
+        launch_bf16_gemm(
+            self.cublas,
+            self.buf_norm.as_ptr(),
+            self.weights.d_layers[0].attn_conv_proj.as_ptr(),
+            self.buf_conv_coeff.as_mut_ptr(),
+            m_batch,
+            CONV_PROJ_N,
+            D_MODEL as i32,
         )?;
-        {
-            self.inner.kernels.launch_embed_nvfp4(
-                stream,
-                self.inner.d_blk_ids.as_ptr(),
-                self.inner.weights.embed_w.w.as_ptr(),
-                self.inner.weights.embed_w.s.as_ref().unwrap().as_ptr(),
-                self.inner.weights.embed_w.s2,
-                self.inner.buf_x.as_mut_ptr(),
+        launch_bf16_gemm(
+            self.cublas,
+            self.buf_norm.as_ptr(),
+            self.weights.sel_proj.as_ptr(),
+            self.buf_sel_proj.as_mut_ptr(),
+            m_batch,
+            SEL_RANK,
+            D_MODEL as i32,
+        )?;
+        cuda_check(
+            unsafe { cudaStreamSynchronize(self.stream) },
+            "warmup cublas before graph capture",
+        )
+    }
+
+    /// Enqueue Draft (5L + lm_head + topk16 + selector) kernels onto `self.stream`.
+    /// All per-round varying state (`d_blk_ids`, `d_pos_per_req`, `d_anchor_ids`) is device-resident;
+    /// every host scalar argument (`b`, `k_blk`, `m_batch`, `m_pad`, `draft_swa_cap`) is round-invariant.
+    fn enqueue_draft(&mut self) -> Result<()> {
+        let stream = self.stream;
+        let b = self.b as i32;
+        let k_blk = self.k_blk as i32;
+        let m_batch = self.m_batch;
+        let m_pad = align16(m_batch);
+        let draft_swa_cap = self.draft_swa_cap as i32;
+        let use_dspark = self.use_dspark;
+
+        self.kernels.launch_embed_rmsnorm(
+            stream,
+            self.d_blk_ids.as_ptr(),
+            self.weights.embed_w.w.as_ptr(),
+            self.weights.embed_w.s.as_ref().unwrap().as_ptr(),
+            self.weights.embed_w.s2,
+            self.weights.d_layers[0].input_ln.as_ptr(),
+            self.buf_x.as_mut_ptr(),
+            self.buf_norm.as_mut_ptr(),
+            m_batch as i32,
+            RMS_EPS,
+        )?;
+
+        let use_w4a16_draft_rest = self.w4a16_mask.draft_rest && m_batch <= W4A16_MAX_M;
+
+        for l in 0..D_LAYERS {
+            launch_bf16_gemm(
+                self.cublas,
+                self.buf_norm.as_ptr(),
+                self.weights.d_layers[l].attn_conv_proj.as_ptr(),
+                self.buf_conv_coeff.as_mut_ptr(),
                 m_batch as i32,
+                CONV_PROJ_N,
                 D_MODEL as i32,
             )?;
 
-            for l in 0..D_LAYERS {
-                if l == 0 {
-                    self.inner.kernels.launch_rmsnorm(
-                        stream,
-                        m_batch as i32,
-                        self.inner.buf_x.as_ptr(),
-                        ptr::null_mut(),
-                        self.inner.weights.d_layers[l].input_ln.as_ptr(),
-                        self.inner.buf_norm.as_mut_ptr(),
-                        D_MODEL as i32,
-                        RMS_EPS,
-                    )?;
-                } else {
-                    self.inner.kernels.launch_rmsnorm(
-                        stream,
-                        m_batch as i32,
-                        self.inner.buf_conv.as_ptr(),
-                        self.inner.buf_x.as_mut_ptr(),
-                        self.inner.weights.d_layers[l].input_ln.as_ptr(),
-                        self.inner.buf_norm.as_mut_ptr(),
-                        D_MODEL as i32,
-                        RMS_EPS,
-                    )?;
-                }
+            let qkv_ptr = &self.weights.d_layers[l].qkv_proj as *const Nvfp4Weight;
+            let o_ptr = &self.weights.d_layers[l].o_proj as *const Nvfp4Weight;
+            let gu_ptr = &self.weights.d_layers[l].mlp_gu_proj as *const Nvfp4Weight;
+            let md_ptr = &self.weights.d_layers[l].mlp_down as *const Nvfp4Weight;
+            let s_v_ratio = self.weights.d_layers[l].s_v_ratio;
+            let s_up_ratio = self.weights.d_layers[l].s_up_ratio;
 
-                launch_bf16_gemm(
-                    self.inner.cublas,
-                    self.inner.buf_norm.as_ptr(),
-                    self.inner.weights.d_layers[l].attn_conv_proj.as_ptr(),
-                    self.inner.buf_conv_coeff.as_mut_ptr(),
-                    m_batch as i32,
-                    CONV_PROJ_N,
-                    D_MODEL as i32,
-                )?;
-                self.inner.kernels.launch_grouped_conv_batched(
+            if use_w4a16_draft_rest {
+                let conv_ptr = self
+                    .buf_w4a16_conv
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("W4A16 conv scratch buffer not allocated"))?
+                    .as_mut_ptr();
+                self.kernels.launch_grouped_conv_batched(
                     stream,
-                    self.inner.buf_norm.as_ptr(),
-                    self.inner.weights.d_layers[l].attn_conv_base.as_ptr(),
-                    self.inner.buf_conv_coeff.as_ptr(),
-                    self.inner.buf_conv.as_mut_ptr(),
+                    self.buf_norm.as_ptr(),
+                    self.weights.d_layers[l].attn_conv_base.as_ptr(),
+                    self.buf_conv_coeff.as_ptr(),
+                    conv_ptr,
                     b,
                     k_blk,
                     D_MODEL as i32,
                     CONV_GROUPS,
                     0,
                 )?;
-                self.inner.quant_act(self.inner.buf_conv.as_ptr(), m_batch, D_MODEL)?;
-
-                let qkv_ptr = &self.inner.weights.d_layers[l].qkv_proj as *const Nvfp4Weight;
-                let o_ptr = &self.inner.weights.d_layers[l].o_proj as *const Nvfp4Weight;
-                let gu_ptr = &self.inner.weights.d_layers[l].mlp_gu_proj as *const Nvfp4Weight;
-                let md_ptr = &self.inner.weights.d_layers[l].mlp_down as *const Nvfp4Weight;
-                let s_v_ratio = self.inner.weights.d_layers[l].s_v_ratio;
-                let s_up_ratio = self.inner.weights.d_layers[l].s_up_ratio;
-
-                self.inner.linear(qkv_ptr, self.inner.buf_qkvg.as_mut_ptr(), m_batch, 6144, D_MODEL)?;
-                self.inner.kernels.launch_fused_qkv_norm_rope_batched(
-                    stream,
-                    self.inner.buf_qkvg.as_ptr(),
-                    self.inner.buf_q.as_mut_ptr(),
-                    self.inner.buf_k.as_mut_ptr(),
-                    self.inner.buf_v.as_mut_ptr(),
-                    self.inner.weights.d_layers[l].q_norm.as_ptr(),
-                    self.inner.weights.d_layers[l].k_norm.as_ptr(),
-                    self.inner.d_pos_per_req.as_ptr(),
-                    b,
-                    k_blk,
-                    s_v_ratio,
-                    RMS_EPS,
-                    ROPE_THETA,
+                self.linear_w4a16(
+                    qkv_ptr,
+                    conv_ptr as *const c_void,
+                    self.buf_qkvg.as_mut_ptr(),
+                    m_batch,
+                    6144,
+                    D_MODEL,
                 )?;
-                self.inner.kernels.launch_noncausal_gqa_attn_batched(
+            } else {
+                self.kernels.launch_grouped_conv_quant_nvfp4(
                     stream,
-                    self.inner.buf_q.as_ptr(),
-                    self.inner.buf_k.as_ptr(),
-                    self.inner.buf_v.as_ptr(),
-                    self.inner.d_kcache[l].as_ptr(),
-                    self.inner.d_vcache[l].as_ptr(),
-                    self.inner.buf_attn_o.as_mut_ptr(),
-                    self.inner.d_pos_per_req.as_ptr(),
+                    self.buf_norm.as_ptr(),
+                    self.weights.d_layers[l].attn_conv_base.as_ptr(),
+                    self.buf_conv_coeff.as_ptr(),
+                    self.buf_x_fp4.as_mut_ptr(),
+                    self.buf_x_scale_swz.as_mut_ptr(),
+                    m_batch as i32,
+                    m_pad as i32,
+                    k_blk,
+                )?;
+                self.linear(qkv_ptr, self.buf_qkvg.as_mut_ptr(), m_batch, 6144, D_MODEL)?;
+            }
+            self.kernels.launch_fused_qkv_norm_rope_batched(
+                stream,
+                self.buf_qkvg.as_ptr(),
+                self.buf_q.as_mut_ptr(),
+                self.buf_k.as_mut_ptr(),
+                self.buf_v.as_mut_ptr(),
+                self.weights.d_layers[l].q_norm.as_ptr(),
+                self.weights.d_layers[l].k_norm.as_ptr(),
+                self.d_pos_per_req.as_ptr(),
+                b,
+                k_blk,
+                s_v_ratio,
+                RMS_EPS,
+                ROPE_THETA,
+            )?;
+            if use_w4a16_draft_rest {
+                self.kernels.launch_noncausal_gqa_attn_batched(
+                    stream,
+                    self.buf_q.as_ptr(),
+                    self.buf_k.as_ptr(),
+                    self.buf_v.as_ptr(),
+                    self.d_kcache[l].as_ptr(),
+                    self.d_vcache[l].as_ptr(),
+                    self.buf_attn_o.as_mut_ptr(),
+                    self.d_pos_per_req.as_ptr(),
                     b,
                     k_blk,
-                    cache_cap,
+                    draft_swa_cap,
                     SWA_WINDOW,
                 )?;
-                self.inner.quant_act(self.inner.buf_attn_o.as_ptr(), m_batch, Q_DIM)?;
-                self.inner.linear(o_ptr, self.inner.buf_delta.as_mut_ptr(), m_batch, D_MODEL, Q_DIM)?;
-                self.inner.kernels.launch_grouped_conv_batched(
+                self.linear_w4a16(
+                    o_ptr,
+                    self.buf_attn_o.as_ptr(),
+                    self.buf_delta.as_mut_ptr(),
+                    m_batch,
+                    D_MODEL,
+                    Q_DIM,
+                )?;
+            } else {
+                self.kernels.launch_noncausal_gqa_attn_quant_nvfp4(
                     stream,
-                    self.inner.buf_delta.as_ptr(),
-                    self.inner.weights.d_layers[l].attn_conv_base.as_ptr(),
-                    self.inner.buf_conv_coeff.as_ptr(),
-                    self.inner.buf_conv.as_mut_ptr(),
+                    self.buf_q.as_ptr(),
+                    self.buf_k.as_ptr(),
+                    self.buf_v.as_ptr(),
+                    self.d_kcache[l].as_ptr(),
+                    self.d_vcache[l].as_ptr(),
+                    self.buf_x_fp4.as_mut_ptr(),
+                    self.buf_x_scale_swz.as_mut_ptr(),
+                    self.d_pos_per_req.as_ptr(),
                     b,
                     k_blk,
-                    D_MODEL as i32,
-                    CONV_GROUPS,
-                    1,
+                    m_pad as i32,
+                    draft_swa_cap,
+                    SWA_WINDOW,
                 )?;
-                self.inner.kernels.launch_rmsnorm(
+                self.linear(o_ptr, self.buf_delta.as_mut_ptr(), m_batch, D_MODEL, Q_DIM)?;
+            }
+            self.kernels.launch_grouped_conv_res_rmsnorm(
+                stream,
+                self.buf_delta.as_ptr(),
+                self.weights.d_layers[l].attn_conv_base.as_ptr(),
+                self.buf_conv_coeff.as_ptr(),
+                self.buf_x.as_mut_ptr(),
+                self.weights.d_layers[l].post_attn_ln.as_ptr(),
+                self.buf_norm.as_mut_ptr(),
+                m_batch as i32,
+                k_blk,
+                RMS_EPS,
+            )?;
+            launch_bf16_gemm(
+                self.cublas,
+                self.buf_norm.as_ptr(),
+                self.weights.d_layers[l].mlp_conv_proj.as_ptr(),
+                self.buf_conv_coeff.as_mut_ptr(),
+                m_batch as i32,
+                CONV_PROJ_N,
+                D_MODEL as i32,
+            )?;
+            if use_w4a16_draft_rest {
+                let conv_ptr = self
+                    .buf_w4a16_conv
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("W4A16 conv scratch buffer not allocated"))?
+                    .as_mut_ptr();
+                self.kernels.launch_grouped_conv_batched(
                     stream,
-                    m_batch as i32,
-                    self.inner.buf_conv.as_ptr(),
-                    self.inner.buf_x.as_mut_ptr(),
-                    self.inner.weights.d_layers[l].post_attn_ln.as_ptr(),
-                    self.inner.buf_norm.as_mut_ptr(),
-                    D_MODEL as i32,
-                    RMS_EPS,
-                )?;
-                launch_bf16_gemm(
-                    self.inner.cublas,
-                    self.inner.buf_norm.as_ptr(),
-                    self.inner.weights.d_layers[l].mlp_conv_proj.as_ptr(),
-                    self.inner.buf_conv_coeff.as_mut_ptr(),
-                    m_batch as i32,
-                    CONV_PROJ_N,
-                    D_MODEL as i32,
-                )?;
-                self.inner.kernels.launch_grouped_conv_batched(
-                    stream,
-                    self.inner.buf_norm.as_ptr(),
-                    self.inner.weights.d_layers[l].mlp_conv_base.as_ptr(),
-                    self.inner.buf_conv_coeff.as_ptr(),
-                    self.inner.buf_conv.as_mut_ptr(),
+                    self.buf_norm.as_ptr(),
+                    self.weights.d_layers[l].mlp_conv_base.as_ptr(),
+                    self.buf_conv_coeff.as_ptr(),
+                    conv_ptr,
                     b,
                     k_blk,
                     D_MODEL as i32,
                     CONV_GROUPS,
                     0,
                 )?;
-                self.inner.quant_act(self.inner.buf_conv.as_ptr(), m_batch, D_MODEL)?;
-                self.inner.linear(gu_ptr, self.inner.buf_mlp_gu.as_mut_ptr(), m_batch, 2 * D_MLP, D_MODEL)?;
-                self.inner.kernels.launch_silu_mul_quant(
+                self.linear_w4a16(
+                    gu_ptr,
+                    conv_ptr as *const c_void,
+                    self.buf_mlp_gu.as_mut_ptr(),
+                    m_batch,
+                    2 * D_MLP,
+                    D_MODEL,
+                )?;
+                let mlp_a_ptr = self
+                    .buf_w4a16_mlp_a
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("W4A16 MLP scratch buffer not allocated"))?
+                    .as_mut_ptr();
+                self.kernels.launch_silu_mul_bf16(
                     stream,
-                    self.inner.buf_mlp_gu.as_ptr(),
-                    self.inner.buf_x_fp4.as_mut_ptr(),
-                    self.inner.buf_x_scale_swz.as_mut_ptr(),
+                    self.buf_mlp_gu.as_ptr(),
+                    mlp_a_ptr,
+                    m_batch as i32,
+                    D_MLP as i32,
+                    s_up_ratio,
+                )?;
+                self.linear_w4a16(
+                    md_ptr,
+                    mlp_a_ptr as *const c_void,
+                    self.buf_delta.as_mut_ptr(),
+                    m_batch,
+                    D_MODEL,
+                    D_MLP,
+                )?;
+            } else {
+                self.kernels.launch_grouped_conv_quant_nvfp4(
+                    stream,
+                    self.buf_norm.as_ptr(),
+                    self.weights.d_layers[l].mlp_conv_base.as_ptr(),
+                    self.buf_conv_coeff.as_ptr(),
+                    self.buf_x_fp4.as_mut_ptr(),
+                    self.buf_x_scale_swz.as_mut_ptr(),
+                    m_batch as i32,
+                    m_pad as i32,
+                    k_blk,
+                )?;
+                self.linear(
+                    gu_ptr,
+                    self.buf_mlp_gu.as_mut_ptr(),
+                    m_batch,
+                    2 * D_MLP,
+                    D_MODEL,
+                )?;
+                self.kernels.launch_silu_mul_quant(
+                    stream,
+                    self.buf_mlp_gu.as_ptr(),
+                    self.buf_x_fp4.as_mut_ptr(),
+                    self.buf_x_scale_swz.as_mut_ptr(),
                     1.0,
                     s_up_ratio,
                     m_batch as i32,
                     m_pad as i32,
                     D_MLP as i32,
+                    1.0 / self.weights.d_layers[l].mlp_down.x_s2,
                 )?;
-                self.inner.linear(md_ptr, self.inner.buf_delta.as_mut_ptr(), m_batch, D_MODEL, D_MLP)?;
-                self.inner.kernels.launch_grouped_conv_batched(
-                    stream,
-                    self.inner.buf_delta.as_ptr(),
-                    self.inner.weights.d_layers[l].mlp_conv_base.as_ptr(),
-                    self.inner.buf_conv_coeff.as_ptr(),
-                    self.inner.buf_conv.as_mut_ptr(),
-                    b,
-                    k_blk,
-                    D_MODEL as i32,
-                    CONV_GROUPS,
-                    1,
-                )?;
+                self.linear(md_ptr, self.buf_delta.as_mut_ptr(), m_batch, D_MODEL, D_MLP)?;
             }
-
-            self.inner.kernels.launch_rmsnorm(
-                stream,
-                m_batch as i32,
-                self.inner.buf_conv.as_ptr(),
-                self.inner.buf_x.as_mut_ptr(),
-                self.inner.weights.d_norm.as_ptr(),
-                self.inner.buf_norm.as_mut_ptr(),
-                D_MODEL as i32,
-                RMS_EPS,
-            )?;
-            self.inner.quant_act(self.inner.buf_norm.as_ptr(), m_batch, D_MODEL)?;
-            let lm_ptr = &self.inner.weights.lm_head_w as *const Nvfp4Weight;
-            self.inner.linear(lm_ptr, self.inner.buf_logits.as_mut_ptr(), m_batch, VOCAB_SIZE, D_MODEL)?;
-            self.inner.kernels.launch_topk16_stage1(
-                stream,
-                m_batch as i32,
-                self.inner.buf_logits.as_ptr(),
-                self.inner.d_part_ids.as_mut_ptr(),
-                self.inner.d_part_vals.as_mut_ptr(),
-                VOCAB_SIZE as i32,
-            )?;
-            self.inner.kernels.launch_topk16_stage2(
-                stream,
-                m_batch as i32,
-                self.inner.d_part_ids.as_ptr(),
-                self.inner.d_part_vals.as_ptr(),
-                self.inner.d_cand_ids.as_mut_ptr(),
-                self.inner.d_cand_logits.as_mut_ptr(),
-                OUT_MUL,
-                SOFTCAP,
-            )?;
-            launch_bf16_gemm(
-                self.inner.cublas,
-                self.inner.buf_norm.as_ptr(),
-                self.inner.weights.sel_proj.as_ptr(),
-                self.inner.buf_sel_proj.as_mut_ptr(),
-                m_batch as i32,
-                SEL_RANK,
-                D_MODEL as i32,
-            )?;
-            if use_dspark {
-                self.inner.kernels.launch_selector_walk_dspark_batched(
+            if l + 1 < D_LAYERS {
+                self.kernels.launch_grouped_conv_res_rmsnorm(
                     stream,
-                    b,
-                    self.inner.buf_sel_proj.as_ptr(),
-                    self.inner.weights.sel_pred.as_ptr(),
-                    self.inner.weights.sel_succ.as_ptr(),
-                    self.inner.d_cand_ids.as_ptr(),
-                    self.inner.d_cand_logits.as_ptr(),
-                    self.inner.d_draft_ids.as_mut_ptr(),
-                    self.inner.d_surv_probs.as_mut_ptr(),
-                    self.inner.d_anchor_ids.as_ptr(),
+                    self.buf_delta.as_ptr(),
+                    self.weights.d_layers[l].mlp_conv_base.as_ptr(),
+                    self.buf_conv_coeff.as_ptr(),
+                    self.buf_x.as_mut_ptr(),
+                    self.weights.d_layers[l + 1].input_ln.as_ptr(),
+                    self.buf_norm.as_mut_ptr(),
+                    m_batch as i32,
                     k_blk,
+                    RMS_EPS,
                 )?;
             } else {
-                self.inner.kernels.launch_selector_greedy_walk_batched(
+                self.kernels.launch_grouped_conv_res_rmsnorm_quant_nvfp4(
                     stream,
-                    b,
-                    self.inner.buf_sel_proj.as_ptr(),
-                    self.inner.weights.sel_pred.as_ptr(),
-                    self.inner.weights.sel_succ.as_ptr(),
-                    self.inner.d_cand_ids.as_ptr(),
-                    self.inner.d_cand_logits.as_ptr(),
-                    self.inner.d_draft_ids.as_mut_ptr(),
-                    self.inner.d_anchor_ids.as_ptr(),
+                    self.buf_delta.as_ptr(),
+                    self.weights.d_layers[l].mlp_conv_base.as_ptr(),
+                    self.buf_conv_coeff.as_ptr(),
+                    self.buf_x.as_mut_ptr(),
+                    self.weights.d_norm.as_ptr(),
+                    self.buf_norm.as_mut_ptr(),
+                    self.buf_x_fp4.as_mut_ptr(),
+                    self.buf_x_scale_swz.as_mut_ptr(),
+                    m_batch as i32,
+                    m_pad as i32,
                     k_blk,
+                    RMS_EPS,
                 )?;
             }
         }
-        cuda_check(
-            unsafe { cudaStreamEndCapture(stream, &mut self.inner.g_draft) },
-            "end capture draft",
-        )?;
-        cuda_check(
-            unsafe { cudaGraphInstantiateWithFlags(&mut self.inner.exec_draft, self.inner.g_draft, 0) },
-            "instantiate draft",
-        )?;
 
-        // 2. Target Verify CUDA Graph (52L)
-        cuda_check(
-            unsafe { cudaStreamBeginCapture(stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL) },
-            "begin capture verify",
+        let lm_ptr = &self.weights.lm_head_w as *const Nvfp4Weight;
+        self.linear(
+            lm_ptr,
+            self.buf_logits.as_mut_ptr(),
+            m_batch,
+            VOCAB_SIZE,
+            D_MODEL,
         )?;
-        {
-            let ver_in_ids = if use_dspark {
-                self.inner.d_rag_tok.as_ptr()
+        self.kernels.launch_topk16_stage1(
+            stream,
+            m_batch as i32,
+            self.buf_logits.as_ptr(),
+            self.d_part_ids.as_mut_ptr(),
+            self.d_part_vals.as_mut_ptr(),
+            VOCAB_SIZE as i32,
+        )?;
+        self.kernels.launch_topk16_stage2(
+            stream,
+            m_batch as i32,
+            self.d_part_ids.as_ptr(),
+            self.d_part_vals.as_ptr(),
+            self.d_cand_ids.as_mut_ptr(),
+            self.d_cand_logits.as_mut_ptr(),
+            OUT_MUL,
+            SOFTCAP,
+        )?;
+        launch_bf16_gemm(
+            self.cublas,
+            self.buf_norm.as_ptr(),
+            self.weights.sel_proj.as_ptr(),
+            self.buf_sel_proj.as_mut_ptr(),
+            m_batch as i32,
+            SEL_RANK,
+            D_MODEL as i32,
+        )?;
+        if use_dspark {
+            self.kernels.launch_selector_walk_dspark_batched(
+                stream,
+                b,
+                self.buf_sel_proj.as_ptr(),
+                self.weights.sel_pred.as_ptr(),
+                self.weights.sel_succ.as_ptr(),
+                self.d_cand_ids.as_ptr(),
+                self.d_cand_logits.as_ptr(),
+                self.d_draft_ids.as_mut_ptr(),
+                self.d_surv_probs.as_mut_ptr(),
+                self.d_anchor_ids.as_ptr(),
+                k_blk,
+            )?;
+        } else {
+            self.kernels.launch_selector_greedy_walk_batched(
+                stream,
+                b,
+                self.buf_sel_proj.as_ptr(),
+                self.weights.sel_pred.as_ptr(),
+                self.weights.sel_succ.as_ptr(),
+                self.d_cand_ids.as_ptr(),
+                self.d_cand_logits.as_ptr(),
+                self.d_draft_ids.as_mut_ptr(),
+                self.d_anchor_ids.as_ptr(),
+                k_blk,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Enqueue Target Verify (52L + lm_head + argmax) kernels onto `self.stream`.
+    /// All per-round varying state (`d_draft_ids`/`d_rag_tok`, `d_pos_per_req`/`d_rag_req`/`d_rag_pos`)
+    /// is device-resident; every host scalar argument (`b`, `k_blk`, `t_verify`, `t_pad`, `layer_cap`)
+    /// is round-invariant.
+    fn enqueue_verify(&mut self) -> Result<()> {
+        let stream = self.stream;
+        let b = self.b as i32;
+        let k_blk = self.k_blk as i32;
+        let t_verify = self.t_verify;
+        let t_pad = align16(t_verify);
+        let cache_cap = self.cache_cap as i32;
+        let target_swa_cap = self.target_swa_cap as i32;
+        let use_dspark = self.use_dspark;
+
+        let ver_in_ids = if use_dspark {
+            self.d_rag_tok.as_ptr()
+        } else {
+            self.d_draft_ids.as_ptr()
+        };
+        self.kernels.launch_embed_nvfp4(
+            stream,
+            ver_in_ids,
+            self.weights.embed_w.w.as_ptr(),
+            self.weights.embed_w.s.as_ref().unwrap().as_ptr(),
+            self.weights.embed_w.s2,
+            self.buf_norm.as_mut_ptr(),
+            t_verify as i32,
+            D_MODEL as i32,
+        )?;
+        self.kernels.launch_centered_rmsnorm(
+            stream,
+            t_verify as i32,
+            self.buf_norm.as_ptr(),
+            ptr::null(),
+            self.buf_x.as_mut_ptr(),
+            D_MODEL as i32,
+            RMS_EPS,
+            0.0,
+        )?;
+        self.kernels.launch_centered_rmsnorm(
+            stream,
+            t_verify as i32,
+            self.buf_x.as_ptr(),
+            self.weights.t_layers[0].input_ln.as_ptr(),
+            self.buf_norm.as_mut_ptr(),
+            D_MODEL as i32,
+            RMS_EPS,
+            1.0,
+        )?;
+        let use_w4a16_qkvg = self.w4a16_mask.qkvg && t_verify <= W4A16_MAX_M;
+        let use_w4a16_o = self.w4a16_mask.o_proj && t_verify <= W4A16_MAX_M;
+        if !use_w4a16_qkvg {
+            self.quant_act(self.buf_norm.as_ptr(), t_verify, D_MODEL)?;
+        }
+
+        let mut cap_idx = 0usize;
+        for l in 0..T_LAYERS {
+            if cap_idx < NUM_CAPTURE && l == CAPTURE_IDS[cap_idx] {
+                cuda_check(
+                    unsafe {
+                        cudaMemcpy2DAsync(
+                            self.buf_capture.byte_mut_ptr(cap_idx * D_MODEL * 2),
+                            NUM_CAPTURE * D_MODEL * 2,
+                            self.buf_x.as_ptr(),
+                            D_MODEL * 2,
+                            D_MODEL * 2,
+                            t_verify,
+                            CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                            stream,
+                        )
+                    },
+                    "verify capture hidden",
+                )?;
+                cap_idx += 1;
+            }
+
+            let is_swa = self.weights.t_layers[l].is_swa;
+            let layer_cap = if is_swa { target_swa_cap } else { cache_cap };
+            let s_v_ratio = self.weights.t_layers[l].s_v_ratio;
+            let s_gate_ratio = self.weights.t_layers[l].s_gate_ratio;
+            let s_up_ratio = self.weights.t_layers[l].s_up_ratio;
+
+            let qkvg_ptr = &self.weights.t_layers[l].qkvg_proj as *const Nvfp4Weight;
+            let o_ptr = &self.weights.t_layers[l].o_proj as *const Nvfp4Weight;
+            let gu_ptr = &self.weights.t_layers[l].mlp_gu_proj as *const Nvfp4Weight;
+            let md_ptr = &self.weights.t_layers[l].mlp_down as *const Nvfp4Weight;
+
+            if use_w4a16_qkvg {
+                self.linear_w4a16(
+                    qkvg_ptr,
+                    self.buf_norm.as_ptr(),
+                    self.buf_qkvg.as_mut_ptr(),
+                    t_verify,
+                    8704,
+                    D_MODEL,
+                )?;
             } else {
-                self.inner.d_draft_ids.as_ptr()
-            };
-            self.inner.kernels.launch_embed_nvfp4(
+                self.linear(
+                    qkvg_ptr,
+                    self.buf_qkvg.as_mut_ptr(),
+                    t_verify,
+                    8704,
+                    D_MODEL,
+                )?;
+            }
+            if use_dspark {
+                self.kernels.launch_target_fused_qkvg_rope_write_ragged(
+                    stream,
+                    self.buf_qkvg.as_ptr(),
+                    self.buf_q.as_mut_ptr(),
+                    self.buf_gate.as_mut_ptr(),
+                    self.t_kcache[l].as_mut_ptr(),
+                    self.t_vcache[l].as_mut_ptr(),
+                    self.d_rag_req.as_ptr(),
+                    self.d_rag_pos.as_ptr(),
+                    t_verify as i32,
+                    layer_cap,
+                    if is_swa { 1 } else { 0 },
+                    QK_SCALE,
+                    s_v_ratio,
+                    s_gate_ratio,
+                    RMS_EPS,
+                    ROPE_THETA,
+                )?;
+                self.kernels.launch_target_causal_gqa_gated_ragged(
+                    stream,
+                    self.buf_q.as_ptr(),
+                    self.t_kcache[l].as_ptr(),
+                    self.t_vcache[l].as_ptr(),
+                    self.buf_gate.as_ptr(),
+                    self.buf_attn_o.as_mut_ptr(),
+                    self.d_rag_req.as_ptr(),
+                    self.d_rag_pos.as_ptr(),
+                    t_verify as i32,
+                    layer_cap,
+                    if is_swa { SWA_WINDOW } else { 0 },
+                )?;
+            } else {
+                self.kernels.launch_target_fused_qkvg_rope_write_batched(
+                    stream,
+                    t_verify as i32,
+                    self.buf_qkvg.as_ptr(),
+                    self.buf_q.as_mut_ptr(),
+                    self.buf_gate.as_mut_ptr(),
+                    self.t_kcache[l].as_mut_ptr(),
+                    self.t_vcache[l].as_mut_ptr(),
+                    self.d_pos_per_req.as_ptr(),
+                    b,
+                    k_blk,
+                    layer_cap,
+                    if is_swa { 1 } else { 0 },
+                    QK_SCALE,
+                    s_v_ratio,
+                    s_gate_ratio,
+                    RMS_EPS,
+                    ROPE_THETA,
+                )?;
+                self.kernels.launch_target_causal_gqa_gated_batched(
+                    stream,
+                    t_verify as i32,
+                    self.buf_q.as_ptr(),
+                    self.t_kcache[l].as_ptr(),
+                    self.t_vcache[l].as_ptr(),
+                    self.buf_gate.as_ptr(),
+                    self.buf_attn_o.as_mut_ptr(),
+                    self.d_pos_per_req.as_ptr(),
+                    b,
+                    k_blk,
+                    layer_cap,
+                    if is_swa { SWA_WINDOW } else { 0 },
+                )?;
+            }
+
+            if use_w4a16_o {
+                self.linear_w4a16(
+                    o_ptr,
+                    self.buf_attn_o.as_ptr(),
+                    self.buf_delta.as_mut_ptr(),
+                    t_verify,
+                    D_MODEL,
+                    Q_DIM,
+                )?;
+            } else {
+                self.quant_act(self.buf_attn_o.as_ptr(), t_verify, Q_DIM)?;
+                self.linear(o_ptr, self.buf_delta.as_mut_ptr(), t_verify, D_MODEL, Q_DIM)?;
+            }
+            self.kernels.launch_target_fused_post_pre_quant(
                 stream,
-                ver_in_ids,
-                self.inner.weights.embed_w.w.as_ptr(),
-                self.inner.weights.embed_w.s.as_ref().unwrap().as_ptr(),
-                self.inner.weights.embed_w.s2,
-                self.inner.buf_norm.as_mut_ptr(),
+                self.buf_delta.as_ptr(),
+                self.weights.t_layers[l].post_attn_ln.as_ptr(),
+                self.buf_x.as_mut_ptr(),
+                self.weights.t_layers[l].pre_ffn_ln.as_ptr(),
+                self.buf_x_fp4.as_mut_ptr(),
+                self.buf_x_scale_swz.as_mut_ptr(),
                 t_verify as i32,
-                D_MODEL as i32,
-            )?;
-            self.inner.kernels.launch_centered_rmsnorm(
-                stream,
-                t_verify as i32,
-                self.inner.buf_norm.as_ptr(),
-                ptr::null(),
-                self.inner.buf_x.as_mut_ptr(),
-                D_MODEL as i32,
-                RMS_EPS,
-                0.0,
-            )?;
-            self.inner.kernels.launch_centered_rmsnorm(
-                stream,
-                t_verify as i32,
-                self.inner.buf_x.as_ptr(),
-                self.inner.weights.t_layers[0].input_ln.as_ptr(),
-                self.inner.buf_norm.as_mut_ptr(),
-                D_MODEL as i32,
+                t_pad as i32,
+                POST_EPS,
                 RMS_EPS,
                 1.0,
+                1.0 / self.weights.t_layers[l].mlp_gu_proj.x_s2,
             )?;
-            self.inner.quant_act(self.inner.buf_norm.as_ptr(), t_verify, D_MODEL)?;
+            self.linear(
+                gu_ptr,
+                self.buf_mlp_gu.as_mut_ptr(),
+                t_verify,
+                2 * D_MLP,
+                D_MODEL,
+            )?;
+            self.kernels.launch_silu_mul_quant(
+                stream,
+                self.buf_mlp_gu.as_ptr(),
+                self.buf_x_fp4.as_mut_ptr(),
+                self.buf_x_scale_swz.as_mut_ptr(),
+                1.0,
+                s_up_ratio,
+                t_verify as i32,
+                t_pad as i32,
+                D_MLP as i32,
+                1.0 / self.weights.t_layers[l].mlp_down.x_s2,
+            )?;
+            self.linear(
+                md_ptr,
+                self.buf_delta.as_mut_ptr(),
+                t_verify,
+                D_MODEL,
+                D_MLP,
+            )?;
 
-            let mut cap_idx = 0usize;
-            for l in 0..T_LAYERS {
-                if cap_idx < NUM_CAPTURE && l == CAPTURE_IDS[cap_idx] {
-                    cuda_check(
-                        unsafe {
-                            cudaMemcpy2DAsync(
-                                self.inner.buf_capture.byte_mut_ptr(cap_idx * D_MODEL * 2),
-                                NUM_CAPTURE * D_MODEL * 2,
-                                self.inner.buf_x.as_ptr(),
-                                D_MODEL * 2,
-                                D_MODEL * 2,
-                                t_verify,
-                                CUDA_MEMCPY_DEVICE_TO_DEVICE,
-                                stream,
-                            )
-                        },
-                        "verify capture hidden",
-                    )?;
-                    cap_idx += 1;
-                }
-
-                let is_swa = self.inner.weights.t_layers[l].is_swa;
-                let s_v_ratio = self.inner.weights.t_layers[l].s_v_ratio;
-                let s_gate_ratio = self.inner.weights.t_layers[l].s_gate_ratio;
-                let s_up_ratio = self.inner.weights.t_layers[l].s_up_ratio;
-
-                let qkvg_ptr = &self.inner.weights.t_layers[l].qkvg_proj as *const Nvfp4Weight;
-                let o_ptr = &self.inner.weights.t_layers[l].o_proj as *const Nvfp4Weight;
-                let gu_ptr = &self.inner.weights.t_layers[l].mlp_gu_proj as *const Nvfp4Weight;
-                let md_ptr = &self.inner.weights.t_layers[l].mlp_down as *const Nvfp4Weight;
-
-                self.inner.linear(qkvg_ptr, self.inner.buf_qkvg.as_mut_ptr(), t_verify, 8704, D_MODEL)?;
-                if use_dspark {
-                    self.inner.kernels.launch_target_fused_qkvg_rope_write_ragged(
+            if l + 1 < T_LAYERS {
+                if use_w4a16_qkvg {
+                    self.kernels.launch_target_fused_post_pre_bf16(
                         stream,
-                        self.inner.buf_qkvg.as_ptr(),
-                        self.inner.buf_q.as_mut_ptr(),
-                        self.inner.buf_gate.as_mut_ptr(),
-                        self.inner.t_kcache[l].as_mut_ptr(),
-                        self.inner.t_vcache[l].as_mut_ptr(),
-                        self.inner.d_rag_req.as_ptr(),
-                        self.inner.d_rag_pos.as_ptr(),
+                        self.buf_delta.as_ptr(),
+                        self.weights.t_layers[l].post_ffn_ln.as_ptr(),
+                        self.buf_x.as_mut_ptr(),
+                        self.weights.t_layers[l + 1].input_ln.as_ptr(),
+                        self.buf_norm.as_mut_ptr(),
                         t_verify as i32,
-                        cache_cap,
-                        if is_swa { 1 } else { 0 },
-                        QK_SCALE,
-                        s_v_ratio,
-                        s_gate_ratio,
-                        RMS_EPS,
-                        ROPE_THETA,
-                    )?;
-                    self.inner.kernels.launch_target_causal_gqa_gated_ragged(
-                        stream,
-                        self.inner.buf_q.as_ptr(),
-                        self.inner.t_kcache[l].as_ptr(),
-                        self.inner.t_vcache[l].as_ptr(),
-                        self.inner.buf_gate.as_ptr(),
-                        self.inner.buf_attn_o.as_mut_ptr(),
-                        self.inner.d_rag_req.as_ptr(),
-                        self.inner.d_rag_pos.as_ptr(),
-                        t_verify as i32,
-                        cache_cap,
-                        if is_swa { SWA_WINDOW } else { 0 },
-                    )?;
-                } else {
-                    self.inner.kernels.launch_target_fused_qkvg_rope_write_batched(
-                        stream,
-                        t_verify as i32,
-                        self.inner.buf_qkvg.as_ptr(),
-                        self.inner.buf_q.as_mut_ptr(),
-                        self.inner.buf_gate.as_mut_ptr(),
-                        self.inner.t_kcache[l].as_mut_ptr(),
-                        self.inner.t_vcache[l].as_mut_ptr(),
-                        self.inner.d_pos_per_req.as_ptr(),
-                        b,
-                        k_blk,
-                        cache_cap,
-                        if is_swa { 1 } else { 0 },
-                        QK_SCALE,
-                        s_v_ratio,
-                        s_gate_ratio,
-                        RMS_EPS,
-                        ROPE_THETA,
-                    )?;
-                    self.inner.kernels.launch_target_causal_gqa_gated_batched(
-                        stream,
-                        t_verify as i32,
-                        self.inner.buf_q.as_ptr(),
-                        self.inner.t_kcache[l].as_ptr(),
-                        self.inner.t_vcache[l].as_ptr(),
-                        self.inner.buf_gate.as_ptr(),
-                        self.inner.buf_attn_o.as_mut_ptr(),
-                        self.inner.d_pos_per_req.as_ptr(),
-                        b,
-                        k_blk,
-                        cache_cap,
-                        if is_swa { SWA_WINDOW } else { 0 },
-                    )?;
-                }
-
-                self.inner.quant_act(self.inner.buf_attn_o.as_ptr(), t_verify, Q_DIM)?;
-                self.inner.linear(o_ptr, self.inner.buf_delta.as_mut_ptr(), t_verify, D_MODEL, Q_DIM)?;
-                self.inner.kernels.launch_target_fused_post_pre_quant(
-                    stream,
-                    self.inner.buf_delta.as_ptr(),
-                    self.inner.weights.t_layers[l].post_attn_ln.as_ptr(),
-                    self.inner.buf_x.as_mut_ptr(),
-                    self.inner.weights.t_layers[l].pre_ffn_ln.as_ptr(),
-                    self.inner.buf_x_fp4.as_mut_ptr(),
-                    self.inner.buf_x_scale_swz.as_mut_ptr(),
-                    t_verify as i32,
-                    t_pad as i32,
-                    POST_EPS,
-                    RMS_EPS,
-                    1.0,
-                )?;
-                self.inner.linear(gu_ptr, self.inner.buf_mlp_gu.as_mut_ptr(), t_verify, 2 * D_MLP, D_MODEL)?;
-                self.inner.kernels.launch_silu_mul_quant(
-                    stream,
-                    self.inner.buf_mlp_gu.as_ptr(),
-                    self.inner.buf_x_fp4.as_mut_ptr(),
-                    self.inner.buf_x_scale_swz.as_mut_ptr(),
-                    1.0,
-                    s_up_ratio,
-                    t_verify as i32,
-                    t_pad as i32,
-                    D_MLP as i32,
-                )?;
-                self.inner.linear(md_ptr, self.inner.buf_delta.as_mut_ptr(), t_verify, D_MODEL, D_MLP)?;
-
-                if l + 1 < T_LAYERS {
-                    self.inner.kernels.launch_target_fused_post_pre_quant(
-                        stream,
-                        self.inner.buf_delta.as_ptr(),
-                        self.inner.weights.t_layers[l].post_ffn_ln.as_ptr(),
-                        self.inner.buf_x.as_mut_ptr(),
-                        self.inner.weights.t_layers[l + 1].input_ln.as_ptr(),
-                        self.inner.buf_x_fp4.as_mut_ptr(),
-                        self.inner.buf_x_scale_swz.as_mut_ptr(),
-                        t_verify as i32,
-                        t_pad as i32,
                         POST_EPS,
                         RMS_EPS,
                         1.0,
                     )?;
                 } else {
-                    self.inner.kernels.launch_target_fused_post_pre_quant(
+                    self.kernels.launch_target_fused_post_pre_quant(
                         stream,
-                        self.inner.buf_delta.as_ptr(),
-                        self.inner.weights.t_layers[l].post_ffn_ln.as_ptr(),
-                        self.inner.buf_x.as_mut_ptr(),
-                        self.inner.weights.t_norm.as_ptr(),
-                        self.inner.buf_x_fp4.as_mut_ptr(),
-                        self.inner.buf_x_scale_swz.as_mut_ptr(),
+                        self.buf_delta.as_ptr(),
+                        self.weights.t_layers[l].post_ffn_ln.as_ptr(),
+                        self.buf_x.as_mut_ptr(),
+                        self.weights.t_layers[l + 1].input_ln.as_ptr(),
+                        self.buf_x_fp4.as_mut_ptr(),
+                        self.buf_x_scale_swz.as_mut_ptr(),
                         t_verify as i32,
                         t_pad as i32,
                         POST_EPS,
                         RMS_EPS,
-                        0.0,
+                        1.0,
+                        1.0 / self.weights.t_layers[l + 1].qkvg_proj.x_s2,
                     )?;
                 }
+            } else {
+                self.kernels.launch_target_fused_post_pre_quant(
+                    stream,
+                    self.buf_delta.as_ptr(),
+                    self.weights.t_layers[l].post_ffn_ln.as_ptr(),
+                    self.buf_x.as_mut_ptr(),
+                    self.weights.t_norm.as_ptr(),
+                    self.buf_x_fp4.as_mut_ptr(),
+                    self.buf_x_scale_swz.as_mut_ptr(),
+                    t_verify as i32,
+                    t_pad as i32,
+                    POST_EPS,
+                    RMS_EPS,
+                    0.0,
+                    1.0 / self.weights.lm_head_w.x_s2,
+                )?;
             }
-
-            let lm_ptr = &self.inner.weights.lm_head_w as *const Nvfp4Weight;
-            self.inner.linear(lm_ptr, self.inner.buf_logits.as_mut_ptr(), t_verify, VOCAB_SIZE, D_MODEL)?;
-            self.inner.kernels.launch_argmax(
-                stream,
-                t_verify as i32,
-                self.inner.buf_logits.as_ptr(),
-                self.inner.d_verify_ids.as_mut_ptr(),
-                VOCAB_SIZE as i32,
-            )?;
         }
-        cuda_check(
-            unsafe { cudaStreamEndCapture(stream, &mut self.inner.g_verify) },
-            "end capture verify",
-        )?;
-        cuda_check(
-            unsafe { cudaGraphInstantiateWithFlags(&mut self.inner.exec_verify, self.inner.g_verify, 0) },
-            "instantiate verify",
-        )?;
 
-        // 3. Batched Ctx KV CUDA Graph
-        cuda_check(
-            unsafe { cudaStreamBeginCapture(stream, CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL) },
-            "begin capture ctx",
+        let lm_ptr = &self.weights.lm_head_w as *const Nvfp4Weight;
+        self.linear(
+            lm_ptr,
+            self.buf_logits.as_mut_ptr(),
+            t_verify,
+            VOCAB_SIZE,
+            D_MODEL,
         )?;
-        {
-            self.inner.quant_act(self.inner.buf_capture.as_ptr(), t_verify, NUM_CAPTURE * D_MODEL)?;
-            let d_fc_ptr = &self.inner.weights.d_fc as *const Nvfp4Weight;
-            self.inner.linear(
+        self.kernels.launch_argmax(
+            stream,
+            t_verify as i32,
+            self.buf_logits.as_ptr(),
+            self.d_verify_ids.as_mut_ptr(),
+            VOCAB_SIZE as i32,
+        )?;
+        Ok(())
+    }
+
+    /// Enqueue Batched Ctx KV (d_fc + rmsnorm + 5L K/V proj + ragged KV write) onto `self.stream`.
+    /// All per-round varying state (`d_ctx_req`, `d_ctx_pos`) is device-resident; every host scalar
+    /// argument (`t_verify`, `draft_swa_cap`) is round-invariant.
+    fn enqueue_ctx(&mut self) -> Result<()> {
+        let stream = self.stream;
+        let t_verify = self.t_verify;
+        let draft_swa_cap = self.draft_swa_cap as i32;
+
+        let use_w4a16_draft_fc = self.w4a16_mask.draft_fc && t_verify <= W4A16_MAX_M;
+        let use_w4a16_draft_rest = self.w4a16_mask.draft_rest && t_verify <= W4A16_MAX_M;
+        let d_fc_ptr = &self.weights.d_fc as *const Nvfp4Weight;
+        if use_w4a16_draft_fc {
+            self.linear_w4a16(
                 d_fc_ptr,
-                self.inner.buf_delta.as_mut_ptr(),
+                self.buf_capture.as_ptr(),
+                self.buf_delta.as_mut_ptr(),
                 t_verify,
                 D_MODEL,
                 NUM_CAPTURE * D_MODEL,
             )?;
-            self.inner.kernels.launch_rmsnorm(
-                stream,
-                t_verify as i32,
-                self.inner.buf_delta.as_ptr(),
-                ptr::null_mut(),
-                self.inner.weights.d_hnorm.as_ptr(),
-                self.inner.buf_ctx_h.as_mut_ptr(),
-                D_MODEL as i32,
-                RMS_EPS,
+        } else {
+            self.quant_act(self.buf_capture.as_ptr(), t_verify, NUM_CAPTURE * D_MODEL)?;
+            self.linear(
+                d_fc_ptr,
+                self.buf_delta.as_mut_ptr(),
+                t_verify,
+                D_MODEL,
+                NUM_CAPTURE * D_MODEL,
             )?;
-            self.inner.quant_act(self.inner.buf_ctx_h.as_ptr(), t_verify, D_MODEL)?;
-            for l in 0..D_LAYERS {
-                let k_proj_ptr = &self.inner.weights.d_layers[l].k_proj as *const Nvfp4Weight;
-                let v_proj_ptr = &self.inner.weights.d_layers[l].v_proj as *const Nvfp4Weight;
-                self.inner.linear(k_proj_ptr, self.inner.buf_k.as_mut_ptr(), t_verify, D_KV_DIM, D_MODEL)?;
-                self.inner.linear(v_proj_ptr, self.inner.buf_v.as_mut_ptr(), t_verify, D_KV_DIM, D_MODEL)?;
-                self.inner.kernels.launch_qk_norm_rope_ragged_write(
-                    stream,
-                    self.inner.buf_k.as_ptr(),
-                    self.inner.buf_v.as_ptr(),
-                    self.inner.weights.d_layers[l].k_norm.as_ptr(),
-                    self.inner.d_kcache[l].as_mut_ptr(),
-                    self.inner.d_vcache[l].as_mut_ptr(),
-                    self.inner.d_ctx_req.as_ptr(),
-                    self.inner.d_ctx_pos.as_ptr(),
-                    t_verify as i32,
-                    cache_cap,
-                    RMS_EPS,
-                    ROPE_THETA,
+        }
+        self.kernels.launch_rmsnorm(
+            stream,
+            t_verify as i32,
+            self.buf_delta.as_ptr(),
+            ptr::null_mut(),
+            self.weights.d_hnorm.as_ptr(),
+            self.buf_ctx_h.as_mut_ptr(),
+            D_MODEL as i32,
+            RMS_EPS,
+        )?;
+        if !use_w4a16_draft_rest {
+            self.quant_act(self.buf_ctx_h.as_ptr(), t_verify, D_MODEL)?;
+        }
+        for l in 0..D_LAYERS {
+            let k_proj_ptr = &self.weights.d_layers[l].k_proj as *const Nvfp4Weight;
+            let v_proj_ptr = &self.weights.d_layers[l].v_proj as *const Nvfp4Weight;
+            if use_w4a16_draft_rest {
+                self.linear_w4a16(
+                    k_proj_ptr,
+                    self.buf_ctx_h.as_ptr(),
+                    self.buf_k.as_mut_ptr(),
+                    t_verify,
+                    D_KV_DIM,
+                    D_MODEL,
+                )?;
+                self.linear_w4a16(
+                    v_proj_ptr,
+                    self.buf_ctx_h.as_ptr(),
+                    self.buf_v.as_mut_ptr(),
+                    t_verify,
+                    D_KV_DIM,
+                    D_MODEL,
+                )?;
+            } else {
+                self.linear(
+                    k_proj_ptr,
+                    self.buf_k.as_mut_ptr(),
+                    t_verify,
+                    D_KV_DIM,
+                    D_MODEL,
+                )?;
+                self.linear(
+                    v_proj_ptr,
+                    self.buf_v.as_mut_ptr(),
+                    t_verify,
+                    D_KV_DIM,
+                    D_MODEL,
                 )?;
             }
+            self.kernels.launch_qk_norm_rope_ragged_write(
+                stream,
+                self.buf_k.as_ptr(),
+                self.buf_v.as_ptr(),
+                self.weights.d_layers[l].k_norm.as_ptr(),
+                self.d_kcache[l].as_mut_ptr(),
+                self.d_vcache[l].as_mut_ptr(),
+                self.d_ctx_req.as_ptr(),
+                self.d_ctx_pos.as_ptr(),
+                t_verify as i32,
+                draft_swa_cap,
+                RMS_EPS,
+                ROPE_THETA,
+            )?;
         }
-        cuda_check(
-            unsafe { cudaStreamEndCapture(stream, &mut self.inner.g_ctx) },
-            "end capture ctx",
-        )?;
-        cuda_check(
-            unsafe { cudaGraphInstantiateWithFlags(&mut self.inner.exec_ctx, self.inner.g_ctx, 0) },
-            "instantiate ctx",
-        )?;
+        Ok(())
+    }
+
+    fn capture_single_graph<F>(&mut self, enqueue: F) -> Result<CudaGraphExec>
+    where
+        F: FnOnce(&mut Self) -> Result<()>,
+    {
+        let stream = self.stream;
+        begin_stream_capture(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        if let Err(err) = enqueue(self) {
+            abort_stream_capture(stream);
+            return Err(err);
+        }
+        end_stream_capture_and_instantiate(stream)
+    }
+
+    /// Capture Draft, Target Verify, and Batched Ctx CUDA Graphs keyed by `(b, k_blk, t_verify)`.
+    /// Respects opt-out `MUSE_CUDA_GRAPH=0` and falls back cleanly to ungraphed execution if
+    /// capture fails for any reason.
+    fn capture_all_graphs(&mut self) {
+        self.graphs.invalidate();
+        if !cuda_graph_enabled() {
+            return;
+        }
+        if let Err(err) = self.warmup_cublas_for_capture() {
+            eprintln!(
+                "[cuda_graph] cuBLAS warmup failed ({}); falling back to ungraphed execution",
+                err
+            );
+            return;
+        }
+
+        let key = self.graph_shape_key();
+        let draft = match self.capture_single_graph(|s| s.enqueue_draft()) {
+            Ok(g) => Some(g),
+            Err(err) => {
+                eprintln!(
+                    "[cuda_graph] draft capture failed ({}); falling back to ungraphed draft",
+                    err
+                );
+                None
+            }
+        };
+        let verify = match self.capture_single_graph(|s| s.enqueue_verify()) {
+            Ok(g) => Some(g),
+            Err(err) => {
+                eprintln!(
+                    "[cuda_graph] verify capture failed ({}); falling back to ungraphed verify",
+                    err
+                );
+                None
+            }
+        };
+        let ctx = match self.capture_single_graph(|s| s.enqueue_ctx()) {
+            Ok(g) => Some(g),
+            Err(err) => {
+                eprintln!(
+                    "[cuda_graph] ctx capture failed ({}); falling back to ungraphed ctx",
+                    err
+                );
+                None
+            }
+        };
+        self.graphs.key = Some(key);
+        self.graphs.draft = draft;
+        self.graphs.verify = verify;
+        self.graphs.ctx = ctx;
+    }
+
+    fn launch_draft(&mut self) -> Result<()> {
+        let key = self.graph_shape_key();
+        self.graphs.ensure_key(key);
+        if let Some(ref exec) = self.graphs.draft {
+            exec.launch(self.stream)
+        } else {
+            self.enqueue_draft()
+        }
+    }
+
+    fn launch_verify(&mut self) -> Result<()> {
+        let key = self.graph_shape_key();
+        self.graphs.ensure_key(key);
+        if let Some(ref exec) = self.graphs.verify {
+            exec.launch(self.stream)
+        } else {
+            self.enqueue_verify()
+        }
+    }
+
+    fn launch_ctx(&mut self) -> Result<()> {
+        let key = self.graph_shape_key();
+        self.graphs.ensure_key(key);
+        if let Some(ref exec) = self.graphs.ctx {
+            exec.launch(self.stream)
+        } else {
+            self.enqueue_ctx()
+        }
+    }
+}
+
+impl Engine<Prefilled> {
+    /// Capture CUDA Graphs for Draft (5L + selector), Target Verify (52L), and Batched Ctx KV.
+    /// Opt-out via `MUSE_CUDA_GRAPH=0`; falls back cleanly to ungraphed execution on capture failure.
+    pub fn capture_graphs(mut self) -> Result<Engine<Ready>> {
+        self.inner.capture_all_graphs();
+
+        // Best-effort L2 cache persistence on the hot Draft KV region right before graph replay.
+        self.inner.configure_draft_l2_persistence();
 
         Ok(Engine {
             inner: self.inner,
@@ -1665,7 +2600,9 @@ impl Engine<Ready> {
                 )?;
 
                 cuda_check(cudaEventRecord(self.inner.ev0, stream), "ev0")?;
-                cuda_check(cudaGraphLaunch(self.inner.exec_draft, stream), "launch draft")?;
+            }
+            self.inner.launch_draft()?;
+            unsafe {
                 cuda_check(cudaEventRecord(self.inner.ev1, stream), "ev1")?;
             }
 
@@ -1701,11 +2638,8 @@ impl Engine<Ready> {
                         verify_len[b] = 0;
                         continue;
                     }
-                    let max_vlen = kv_remaining_budget(
-                        self.inner.cur_pos[b],
-                        k_blk,
-                        self.inner.cache_cap,
-                    );
+                    let max_vlen =
+                        kv_remaining_budget(self.inner.cur_pos[b], k_blk, self.inner.cache_cap);
                     if max_vlen == 0 {
                         verify_len[b] = 0;
                         continue;
@@ -1717,9 +2651,7 @@ impl Engine<Ready> {
                 }
                 let extra_budget = t_verify.saturating_sub(active_cnt);
                 if cands.len() > extra_budget {
-                    cands.select_nth_unstable_by(extra_budget, |a, b| {
-                        b.0.total_cmp(&a.0)
-                    });
+                    cands.select_nth_unstable_by(extra_budget, |a, b| b.0.total_cmp(&a.0));
                     cands.truncate(extra_budget);
                 }
                 for &(_, b) in &cands {
@@ -1791,7 +2723,9 @@ impl Engine<Ready> {
                         ),
                         "copy rag_pos",
                     )?;
-                    cuda_check(cudaGraphLaunch(self.inner.exec_verify, stream), "launch verify")?;
+                }
+                self.inner.launch_verify()?;
+                unsafe {
                     cuda_check(
                         cudaMemcpyAsync(
                             h_verify.as_mut_ptr() as *mut c_void,
@@ -1815,8 +2749,8 @@ impl Engine<Ready> {
                         "decode fixed verify",
                     )?;
                 }
+                self.inner.launch_verify()?;
                 unsafe {
-                    cuda_check(cudaGraphLaunch(self.inner.exec_verify, stream), "launch verify")?;
                     cuda_check(
                         cudaMemcpyAsync(
                             h_draft.as_mut_ptr() as *mut c_void,
@@ -1861,16 +2795,20 @@ impl Engine<Ready> {
                 let mut hit_eos = false;
 
                 for i in 0..vlen.saturating_sub(1) {
+                    if self.inner.generated[b].len() >= max_new_tokens {
+                        break;
+                    }
                     if h_verify[v_base + i] == h_draft[d_base + i + 1] {
                         let tok = h_draft[d_base + i + 1];
-                        if self.inner.generated[b].len() < max_new_tokens {
-                            self.inner.generated[b].push(tok);
-                            on_token(b, tok);
-                            emitted_this_round += 1;
-                        }
+                        self.inner.generated[b].push(tok);
+                        on_token(b, tok);
+                        emitted_this_round += 1;
                         accepted += 1;
                         if eos_ids.contains(&tok) {
                             hit_eos = true;
+                            break;
+                        }
+                        if self.inner.generated[b].len() >= max_new_tokens {
                             break;
                         }
                         next_anc = h_verify[v_base + i + 1];
@@ -1942,7 +2880,9 @@ impl Engine<Ready> {
                     "copy ctx_pos",
                 )?;
                 cuda_check(cudaEventRecord(self.inner.ev2, stream), "ev2")?;
-                cuda_check(cudaGraphLaunch(self.inner.exec_ctx, stream), "launch ctx")?;
+            }
+            self.inner.launch_ctx()?;
+            unsafe {
                 cuda_check(cudaEventRecord(self.inner.ev3, stream), "ev3")?;
                 cuda_check(cudaStreamSynchronize(stream), "sync ctx")?;
             }
@@ -1950,8 +2890,14 @@ impl Engine<Ready> {
             let mut d_ms: f32 = 0.0;
             let mut c_ms: f32 = 0.0;
             unsafe {
-                cuda_check(cudaEventElapsedTime(&mut d_ms, self.inner.ev0, self.inner.ev1), "d_ms")?;
-                cuda_check(cudaEventElapsedTime(&mut c_ms, self.inner.ev2, self.inner.ev3), "c_ms")?;
+                cuda_check(
+                    cudaEventElapsedTime(&mut d_ms, self.inner.ev0, self.inner.ev1),
+                    "d_ms",
+                )?;
+                cuda_check(
+                    cudaEventElapsedTime(&mut c_ms, self.inner.ev2, self.inner.ev3),
+                    "c_ms",
+                )?;
             }
             sum_draft_ms += d_ms as f64;
             sum_ctx_ms += c_ms as f64;
@@ -2052,7 +2998,9 @@ impl Engine<Ready> {
         eos_ids: &[i32],
         max_new_tokens: usize,
     ) -> Result<(Option<i32>, Option<&'static str>)> {
-        let tok0 = self.inner.prefill_slot(b, prompt, eos_ids, max_new_tokens)?;
+        let tok0 = self
+            .inner
+            .prefill_slot(b, prompt, eos_ids, max_new_tokens)?;
         if max_new_tokens == 0 {
             return Ok((None, Some("length")));
         }
@@ -2154,8 +3102,8 @@ impl Engine<Ready> {
                 ),
                 "serve copy blk_ids",
             )?;
-            cuda_check(cudaGraphLaunch(self.inner.exec_draft, stream), "serve launch draft")?;
         }
+        self.inner.launch_draft()?;
 
         if use_dspark {
             unsafe {
@@ -2187,11 +3135,8 @@ impl Engine<Ready> {
                 if self.inner.done[b] {
                     scratch.verify_len[b] = 0;
                 } else {
-                    let max_vlen = kv_remaining_budget(
-                        self.inner.cur_pos[b],
-                        k_blk,
-                        self.inner.cache_cap,
-                    );
+                    let max_vlen =
+                        kv_remaining_budget(self.inner.cur_pos[b], k_blk, self.inner.cache_cap);
                     if max_vlen == 0 {
                         scratch.verify_len[b] = 0;
                     } else {
@@ -2207,11 +3152,8 @@ impl Engine<Ready> {
                     if self.inner.done[b] || scratch.verify_len[b] == 0 {
                         continue;
                     }
-                    let max_vlen = kv_remaining_budget(
-                        self.inner.cur_pos[b],
-                        k_blk,
-                        self.inner.cache_cap,
-                    );
+                    let max_vlen =
+                        kv_remaining_budget(self.inner.cur_pos[b], k_blk, self.inner.cache_cap);
                     for j in 1..max_vlen {
                         cands.push((scratch.h_surv[b * k_blk + j], b));
                     }
@@ -2284,7 +3226,9 @@ impl Engine<Ready> {
                     ),
                     "serve copy rag_pos",
                 )?;
-                cuda_check(cudaGraphLaunch(self.inner.exec_verify, stream), "serve launch verify")?;
+            }
+            self.inner.launch_verify()?;
+            unsafe {
                 cuda_check(
                     cudaMemcpyAsync(
                         scratch.h_verify.as_mut_ptr() as *mut c_void,
@@ -2308,8 +3252,8 @@ impl Engine<Ready> {
                     "serve fixed verify",
                 )?;
             }
+            self.inner.launch_verify()?;
             unsafe {
-                cuda_check(cudaGraphLaunch(self.inner.exec_verify, stream), "serve launch verify fixed")?;
                 cuda_check(
                     cudaMemcpyAsync(
                         scratch.h_draft.as_mut_ptr() as *mut c_void,
@@ -2359,13 +3303,14 @@ impl Engine<Ready> {
             let mut client_stopped = false;
 
             for i in 0..vlen.saturating_sub(1) {
+                if self.inner.generated[b].len() >= max_new_b {
+                    break;
+                }
                 if scratch.h_verify[v_base + i] == scratch.h_draft[d_base + i + 1] {
                     let tok = scratch.h_draft[d_base + i + 1];
-                    if self.inner.generated[b].len() < max_new_b {
-                        self.inner.generated[b].push(tok);
-                        if !on_token(b, tok) {
-                            client_stopped = true;
-                        }
+                    self.inner.generated[b].push(tok);
+                    if !on_token(b, tok) {
+                        client_stopped = true;
                     }
                     accepted += 1;
                     if eos_ids.contains(&tok) {
@@ -2373,6 +3318,9 @@ impl Engine<Ready> {
                         break;
                     }
                     if client_stopped {
+                        break;
+                    }
+                    if self.inner.generated[b].len() >= max_new_b {
                         break;
                     }
                     next_anc = scratch.h_verify[v_base + i + 1];
@@ -2448,7 +3396,9 @@ impl Engine<Ready> {
                 ),
                 "serve copy ctx_pos",
             )?;
-            cuda_check(cudaGraphLaunch(self.inner.exec_ctx, stream), "serve launch ctx")?;
+        }
+        self.inner.launch_ctx()?;
+        unsafe {
             cuda_check(cudaStreamSynchronize(stream), "serve sync ctx")?;
         }
 
@@ -2562,6 +3512,73 @@ mod tests {
     }
 
     #[test]
+    fn swa_kv_ring_caps_and_vram_savings_across_all_layers() {
+        const N_T_GLOBAL: usize = 13;
+        const N_T_SWA: usize = 39;
+        assert_eq!(N_T_GLOBAL + N_T_SWA, T_LAYERS);
+
+        // 1. Draft layers always use 2048 (capped to cache_cap) for k_blk <= 2048.
+        assert_eq!(draft_swa_cache_cap(1024, 16), 1024);
+        assert_eq!(draft_swa_cache_cap(2048, 16), 2048);
+        assert_eq!(draft_swa_cache_cap(131_072, 16), 2048);
+        assert_eq!(draft_swa_cache_cap(1_048_576, 16), 2048);
+
+        // 2. Target SWA layers use 2048 when k_blk == 1, and 4096 when 2 <= k_blk <= 2049
+        //    so speculative verify blocks never overwrite keys still in the 2048-token window.
+        assert_eq!(target_swa_cache_cap(131_072, 1), 2048);
+        assert_eq!(target_swa_cache_cap(2048, 16), 2048);
+        assert_eq!(target_swa_cache_cap(4096, 16), 4096);
+        assert_eq!(target_swa_cache_cap(131_072, 16), 4096);
+        assert_eq!(target_swa_cache_cap(1_048_576, 16), 4096);
+
+        // Verify power-of-two invariant & layer_cap selection across all 52 Target layers
+        // (every 4th layer l % 4 == 3 is Global; 39 SWA + 13 Global).
+        let cap = 131_072usize;
+        let mut swa_count = 0usize;
+        let mut global_count = 0usize;
+        for l in 0..T_LAYERS {
+            let is_swa = (l % 4) != 3;
+            let lcap = target_layer_cache_cap(is_swa, cap, 16);
+            assert!(lcap.is_power_of_two());
+            if is_swa {
+                assert_eq!(lcap, 4096);
+                swa_count += 1;
+            } else {
+                assert_eq!(lcap, cap);
+                global_count += 1;
+            }
+        }
+        assert_eq!(swa_count, N_T_SWA);
+        assert_eq!(global_count, N_T_GLOBAL);
+
+        // 3. Exact VRAM math per stream:
+        //    - Unoptimized: (52 * 1 KiB + 5 * 4 KiB) = 72 KiB/tok
+        //    - Optimized marginal cost past ring cap: 13 * 1 KiB = 13 KiB/tok (5.54x reduction!)
+        let bytes_at_64k_k1 = kv_cache_total_bytes(1, 65_536, 1, N_T_GLOBAL, N_T_SWA, D_LAYERS);
+        let bytes_at_128k_k1 = kv_cache_total_bytes(1, 131_072, 1, N_T_GLOBAL, N_T_SWA, D_LAYERS);
+        let marginal_per_tok_k1 = (bytes_at_128k_k1 - bytes_at_64k_k1) / 65_536;
+        assert_eq!(marginal_per_tok_k1, 13 * 1024); // 13 KiB/tok vs 72 KiB/tok
+
+        // Fixed SWA ring per stream:
+        //   - k_blk == 1: (39 * 1 KiB + 5 * 4 KiB) * 2048 = 118 MiB
+        //   - k_blk == 16: (39 * 4096 + 5 * 2048) KiB = 196 MiB
+        let fixed_ring_k1 = bytes_at_128k_k1 - 131_072 * (13 * 1024);
+        assert_eq!(fixed_ring_k1, 118 * 1024 * 1024);
+
+        let bytes_at_64k_k16 = kv_cache_total_bytes(1, 65_536, 16, N_T_GLOBAL, N_T_SWA, D_LAYERS);
+        let bytes_at_128k_k16 = kv_cache_total_bytes(1, 131_072, 16, N_T_GLOBAL, N_T_SWA, D_LAYERS);
+        let marginal_per_tok_k16 = (bytes_at_128k_k16 - bytes_at_64k_k16) / 65_536;
+        assert_eq!(marginal_per_tok_k16, 13 * 1024);
+        let fixed_ring_k16 = bytes_at_128k_k16 - 131_072 * (13 * 1024);
+        assert_eq!(fixed_ring_k16, 196 * 1024 * 1024);
+
+        // At 128K context, unoptimized = 9,216 MiB/stream; optimized (k=16) = 1,860 MiB/stream (~4.95x).
+        let unopt_128k: usize = 131_072usize * (72 * 1024);
+        assert_eq!(unopt_128k, 9_216usize * 1024 * 1024);
+        assert_eq!(bytes_at_128k_k16, 1_860 * 1024 * 1024);
+    }
+
+    #[test]
     fn slot_done_and_abort_all_helpers_clear_active_state() {
         let mut done = vec![false, false, true, false];
         // Out-of-bounds index is a safe no-op.
@@ -2594,5 +3611,71 @@ mod tests {
         let picked_slots: Vec<usize> = cands.iter().map(|&(_, b)| b).collect();
         assert!(picked_slots.contains(&2));
         assert!(picked_slots.contains(&4));
+    }
+
+    #[test]
+    fn cuda_graph_env_opt_out_and_shape_cache_invalidation() {
+        assert!(cuda_graph_enabled_from_val(None));
+        assert!(cuda_graph_enabled_from_val(Some("1")));
+        assert!(cuda_graph_enabled_from_val(Some("true")));
+        assert!(cuda_graph_enabled_from_val(Some("yes")));
+        assert!(!cuda_graph_enabled_from_val(Some("0")));
+        assert!(!cuda_graph_enabled_from_val(Some(" 0 ")));
+        assert!(!cuda_graph_enabled_from_val(Some("false")));
+        assert!(!cuda_graph_enabled_from_val(Some("OFF")));
+        assert!(!cuda_graph_enabled_from_val(Some("no")));
+
+        let mut cache = GraphCache::empty();
+        let k1 = GraphShapeKey {
+            b: 4,
+            k_blk: 16,
+            t_verify: 64,
+        };
+        let k2 = GraphShapeKey {
+            b: 8,
+            k_blk: 16,
+            t_verify: 128,
+        };
+        cache.key = Some(k1);
+        cache.ensure_key(k1);
+        assert_eq!(cache.key, Some(k1));
+        cache.ensure_key(k2);
+        assert_eq!(cache.key, None);
+        assert!(cache.draft.is_none());
+        assert!(cache.verify.is_none());
+        assert!(cache.ctx.is_none());
+    }
+
+    #[test]
+    fn w4a16_mask_parsing_and_scratch_sizing() {
+        let default_mask = W4a16Mask::parse(None).unwrap();
+        assert!(default_mask.o_proj);
+        assert!(!default_mask.qkvg && !default_mask.draft_fc && !default_mask.draft_rest);
+        assert_eq!(default_mask.format_active(), "o_proj");
+        assert!(default_mask.max_splitk_scratch_bytes() > 0);
+
+        for off_spec in ["", "none", "0", "off", "false", " NONE "] {
+            let off = W4a16Mask::parse(Some(off_spec)).unwrap();
+            assert!(!off.any(), "expected all-off for {:?}", off_spec);
+            assert_eq!(off.max_splitk_scratch_bytes(), 0);
+            assert_eq!(off.format_active(), "off");
+        }
+
+        let meta = W4a16Mask::parse(Some("meta")).unwrap();
+        assert!(meta.o_proj && meta.qkvg && meta.draft_fc && meta.draft_rest);
+        assert_eq!(meta.format_active(), "o_proj,qkvg,draft_fc,draft_rest");
+        assert!(meta.max_splitk_scratch_bytes() > 0);
+        assert!(meta.max_splitk_scratch_bytes() <= 16 * 1024 * 1024);
+
+        let sub = W4a16Mask::parse(Some(" o_proj , draft_fc ")).unwrap();
+        assert!(sub.o_proj && !sub.qkvg && sub.draft_fc && !sub.draft_rest);
+        assert_eq!(sub.format_active(), "o_proj,draft_fc");
+
+        assert!(W4a16Mask::parse(Some("o_proj,bogus")).is_err());
+
+        assert_eq!(choose_w4a16_split_k(D_KV_DIM, D_MODEL), 8);
+        assert_eq!(choose_w4a16_split_k(D_MODEL, Q_DIM), 4);
+        assert_eq!(choose_w4a16_split_k(D_MODEL, NUM_CAPTURE * D_MODEL), 8);
+        assert_eq!(choose_w4a16_split_k(2 * D_MLP, D_MODEL), 2);
     }
 }

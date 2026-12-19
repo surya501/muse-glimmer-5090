@@ -4,7 +4,8 @@ use std::ffi::{c_uint, c_void, CString};
 use std::io::Cursor;
 use std::ptr;
 
-const EMBEDDED_PTX_XZ: &[u8] = include_bytes!("../kernels/muse_sm120a.ptx.xz");
+const EMBEDDED_PTX_SM120A_XZ: &[u8] = include_bytes!("../kernels/muse_sm120a.ptx.xz");
+const EMBEDDED_PTX_SM121A_XZ: &[u8] = include_bytes!("../kernels/muse_sm121a.ptx.xz");
 
 const CUDA_ERROR_NO_BINARY_FOR_GPU: CUresult = 209;
 const CUDA_ERROR_UNSUPPORTED_PTX_VERSION: CUresult = 222;
@@ -66,6 +67,7 @@ pub struct PtxKernels {
     pub dflash2_rmsnorm_bf16: CUfunction,
     pub dflash2_qk_norm_rope_bf16: CUfunction,
     pub muse_target_causal_gqa_gated_bf16: CUfunction,
+    pub muse_target_causal_gqa_gated_fa2_bf16: CUfunction,
     pub muse_target_centered_rmsnorm_bf16: CUfunction,
     pub muse_target_post_norm_res_add_bf16: CUfunction,
     pub muse_embed_nvfp4_batch_bf16: CUfunction,
@@ -86,6 +88,15 @@ pub struct PtxKernels {
     pub muse_target_fused_qkvg_rope_write_ragged_bf16: CUfunction,
     pub muse_target_causal_gqa_gated_ragged_bf16: CUfunction,
     pub dflash2_qk_norm_rope_ragged_write_bf16: CUfunction,
+    pub dflash2_embed_rmsnorm_bf16: CUfunction,
+    pub dflash2_grouped_conv_quant_nvfp4_sm120: CUfunction,
+    pub dflash2_grouped_conv_res_rmsnorm_bf16: CUfunction,
+    pub dflash2_grouped_conv_res_rmsnorm_quant_nvfp4_sm120: CUfunction,
+    pub dflash2_noncausal_gqa_attn_quant_nvfp4_sm120: CUfunction,
+    pub muse_target_fused_post_pre_bf16: CUfunction,
+    pub dflash2_silu_mul_bf16: CUfunction,
+    pub muse_w4a16_nvfp4_splitk_f32: CUfunction,
+    pub muse_splitk_reduce_bf16: CUfunction,
 }
 
 unsafe impl Send for PtxKernels {}
@@ -127,16 +138,6 @@ unsafe fn launch(
     )
 }
 
-/// Build an actionable diagnostic when running on DGX Spark GB10 (`sm_121`) without `MUSE_PTX_PATH`.
-pub(crate) fn format_sm121_ptx_error() -> String {
-    "Detected NVIDIA DGX Spark GB10 (sm_121), but the embedded PTX targets sm_120a \
-     and MUSE_PTX_PATH is not set.\n\
-     Compile sm_121a PTX locally and pass MUSE_PTX_PATH:\n\
-       nvcc -ptx -arch=sm_121a -O3 -x cu csrc/muse_kernels.cuh -o muse_sm121a.ptx\n\
-       MUSE_PTX_PATH=./muse_sm121a.ptx ./target/release/muse-glimmer-5090 ..."
-        .to_string()
-}
-
 /// Resolve PTX source bytes for compute capability `(major, minor)`.
 /// When `ptx_path_override` is `Some(path)`, reads raw PTX (or decompresses `.xz`).
 /// Otherwise embeds `sm_120a` PTX, or returns an actionable error on `sm_121`.
@@ -158,14 +159,14 @@ pub(crate) fn resolve_ptx_bytes(
         return Ok(raw);
     }
 
-    if (major, minor) == (12, 1) {
-        bail!("{}", format_sm121_ptx_error());
-    }
-
-    let mut reader = Cursor::new(EMBEDDED_PTX_XZ);
-    let mut ptx_bytes = Vec::with_capacity(330_000);
+    let (blob, label) = match (major, minor) {
+        (12, 1) => (EMBEDDED_PTX_SM121A_XZ, "sm_121a"),
+        _ => (EMBEDDED_PTX_SM120A_XZ, "sm_120a"),
+    };
+    let mut reader = Cursor::new(blob);
+    let mut ptx_bytes = Vec::with_capacity(350_000);
     lzma_rs::xz_decompress(&mut reader, &mut ptx_bytes)
-        .context("Failed to decompress embedded sm_120a PTX (xz)")?;
+        .with_context(|| format!("Failed to decompress embedded {} PTX (xz)", label))?;
     Ok(ptx_bytes)
 }
 
@@ -198,27 +199,103 @@ impl PtxKernels {
         Ok(Self {
             dflash2_rmsnorm_bf16: load_fn(module, "dflash2_rmsnorm_bf16")?,
             dflash2_qk_norm_rope_bf16: load_fn(module, "dflash2_qk_norm_rope_bf16")?,
-            muse_target_causal_gqa_gated_bf16: load_fn(module, "muse_target_causal_gqa_gated_bf16")?,
-            muse_target_centered_rmsnorm_bf16: load_fn(module, "muse_target_centered_rmsnorm_bf16")?,
-            muse_target_post_norm_res_add_bf16: load_fn(module, "muse_target_post_norm_res_add_bf16")?,
+            muse_target_causal_gqa_gated_bf16: load_fn(
+                module,
+                "muse_target_causal_gqa_gated_bf16",
+            )?,
+            muse_target_causal_gqa_gated_fa2_bf16: load_fn(
+                module,
+                "muse_target_causal_gqa_gated_fa2_bf16",
+            )?,
+            muse_target_centered_rmsnorm_bf16: load_fn(
+                module,
+                "muse_target_centered_rmsnorm_bf16",
+            )?,
+            muse_target_post_norm_res_add_bf16: load_fn(
+                module,
+                "muse_target_post_norm_res_add_bf16",
+            )?,
             muse_embed_nvfp4_batch_bf16: load_fn(module, "muse_embed_nvfp4_batch_bf16")?,
             dflash2_argmax_batch_bf16: load_fn(module, "dflash2_argmax_batch_bf16")?,
             dflash2_topk16_stage1_bf16: load_fn(module, "dflash2_topk16_stage1_bf16")?,
             dflash2_topk16_stage2_f32: load_fn(module, "dflash2_topk16_stage2_f32")?,
-            dflash2_quant_act_nvfp4_swizzled_sm120: load_fn(module, "dflash2_quant_act_nvfp4_swizzled_sm120")?,
-            dflash2_silu_mul_quant_nvfp4_swizzled_sm120: load_fn(module, "dflash2_silu_mul_quant_nvfp4_swizzled_sm120")?,
-            muse_target_fused_qkvg_rope_write_bf16: load_fn(module, "muse_target_fused_qkvg_rope_write_bf16")?,
-            muse_target_fused_post_pre_quant_nvfp4_sm120: load_fn(module, "muse_target_fused_post_pre_quant_nvfp4_sm120")?,
-            dflash2_grouped_conv_batched_bf16: load_fn(module, "dflash2_grouped_conv_batched_bf16")?,
-            muse_target_fused_qkvg_rope_write_batched_bf16: load_fn(module, "muse_target_fused_qkvg_rope_write_batched_bf16")?,
-            muse_target_causal_gqa_gated_batched_bf16: load_fn(module, "muse_target_causal_gqa_gated_batched_bf16")?,
-            dflash2_fused_qkv_norm_rope_batched_bf16: load_fn(module, "dflash2_fused_qkv_norm_rope_batched_bf16")?,
-            dflash2_noncausal_gqa_attn_batched_bf16: load_fn(module, "dflash2_noncausal_gqa_attn_batched_bf16")?,
-            dflash2_selector_greedy_walk_batched_bf16: load_fn(module, "dflash2_selector_greedy_walk_batched_bf16")?,
-            dflash2_selector_walk_dspark_batched_bf16: load_fn(module, "dflash2_selector_walk_dspark_batched_bf16")?,
-            muse_target_fused_qkvg_rope_write_ragged_bf16: load_fn(module, "muse_target_fused_qkvg_rope_write_ragged_bf16")?,
-            muse_target_causal_gqa_gated_ragged_bf16: load_fn(module, "muse_target_causal_gqa_gated_ragged_bf16")?,
-            dflash2_qk_norm_rope_ragged_write_bf16: load_fn(module, "dflash2_qk_norm_rope_ragged_write_bf16")?,
+            dflash2_quant_act_nvfp4_swizzled_sm120: load_fn(
+                module,
+                "dflash2_quant_act_nvfp4_swizzled_sm120",
+            )?,
+            dflash2_silu_mul_quant_nvfp4_swizzled_sm120: load_fn(
+                module,
+                "dflash2_silu_mul_quant_nvfp4_swizzled_sm120",
+            )?,
+            muse_target_fused_qkvg_rope_write_bf16: load_fn(
+                module,
+                "muse_target_fused_qkvg_rope_write_bf16",
+            )?,
+            muse_target_fused_post_pre_quant_nvfp4_sm120: load_fn(
+                module,
+                "muse_target_fused_post_pre_quant_nvfp4_sm120",
+            )?,
+            dflash2_grouped_conv_batched_bf16: load_fn(
+                module,
+                "dflash2_grouped_conv_batched_bf16",
+            )?,
+            muse_target_fused_qkvg_rope_write_batched_bf16: load_fn(
+                module,
+                "muse_target_fused_qkvg_rope_write_batched_bf16",
+            )?,
+            muse_target_causal_gqa_gated_batched_bf16: load_fn(
+                module,
+                "muse_target_causal_gqa_gated_batched_bf16",
+            )?,
+            dflash2_fused_qkv_norm_rope_batched_bf16: load_fn(
+                module,
+                "dflash2_fused_qkv_norm_rope_batched_bf16",
+            )?,
+            dflash2_noncausal_gqa_attn_batched_bf16: load_fn(
+                module,
+                "dflash2_noncausal_gqa_attn_batched_bf16",
+            )?,
+            dflash2_selector_greedy_walk_batched_bf16: load_fn(
+                module,
+                "dflash2_selector_greedy_walk_batched_bf16",
+            )?,
+            dflash2_selector_walk_dspark_batched_bf16: load_fn(
+                module,
+                "dflash2_selector_walk_dspark_batched_bf16",
+            )?,
+            muse_target_fused_qkvg_rope_write_ragged_bf16: load_fn(
+                module,
+                "muse_target_fused_qkvg_rope_write_ragged_bf16",
+            )?,
+            muse_target_causal_gqa_gated_ragged_bf16: load_fn(
+                module,
+                "muse_target_causal_gqa_gated_ragged_bf16",
+            )?,
+            dflash2_qk_norm_rope_ragged_write_bf16: load_fn(
+                module,
+                "dflash2_qk_norm_rope_ragged_write_bf16",
+            )?,
+            dflash2_embed_rmsnorm_bf16: load_fn(module, "dflash2_embed_rmsnorm_bf16")?,
+            dflash2_grouped_conv_quant_nvfp4_sm120: load_fn(
+                module,
+                "dflash2_grouped_conv_quant_nvfp4_sm120",
+            )?,
+            dflash2_grouped_conv_res_rmsnorm_bf16: load_fn(
+                module,
+                "dflash2_grouped_conv_res_rmsnorm_bf16",
+            )?,
+            dflash2_grouped_conv_res_rmsnorm_quant_nvfp4_sm120: load_fn(
+                module,
+                "dflash2_grouped_conv_res_rmsnorm_quant_nvfp4_sm120",
+            )?,
+            dflash2_noncausal_gqa_attn_quant_nvfp4_sm120: load_fn(
+                module,
+                "dflash2_noncausal_gqa_attn_quant_nvfp4_sm120",
+            )?,
+            muse_target_fused_post_pre_bf16: load_fn(module, "muse_target_fused_post_pre_bf16")?,
+            dflash2_silu_mul_bf16: load_fn(module, "dflash2_silu_mul_bf16")?,
+            muse_w4a16_nvfp4_splitk_f32: load_fn(module, "muse_w4a16_nvfp4_splitk_f32")?,
+            muse_splitk_reduce_bf16: load_fn(module, "muse_splitk_reduce_bf16")?,
             module,
         })
     }
@@ -324,27 +401,51 @@ impl PtxKernels {
         mut max_cache_len: i32,
         mut sliding_window: i32,
     ) -> Result<()> {
-        let mut params: [*mut c_void; 10] = [
-            &mut q as *mut _ as *mut c_void,
-            &mut k_cache as *mut _ as *mut c_void,
-            &mut v_cache as *mut _ as *mut c_void,
-            &mut gate as *mut _ as *mut c_void,
-            &mut o as *mut _ as *mut c_void,
-            &mut d_start_pos as *mut _ as *mut c_void,
-            &mut start_pos_imm as *mut _ as *mut c_void,
-            &mut m_arg as *mut _ as *mut c_void,
-            &mut max_cache_len as *mut _ as *mut c_void,
-            &mut sliding_window as *mut _ as *mut c_void,
-        ];
-        unsafe {
-            launch(
-                self.muse_target_causal_gqa_gated_bf16,
-                (32, m as u32, 1),
-                (32, 1, 1),
-                stream,
-                &mut params,
-                "muse_target_causal_gqa_gated_bf16",
-            )
+        if d_start_pos.is_null() {
+            let mut params: [*mut c_void; 9] = [
+                &mut q as *mut _ as *mut c_void,
+                &mut k_cache as *mut _ as *mut c_void,
+                &mut v_cache as *mut _ as *mut c_void,
+                &mut gate as *mut _ as *mut c_void,
+                &mut o as *mut _ as *mut c_void,
+                &mut start_pos_imm as *mut _ as *mut c_void,
+                &mut m_arg as *mut _ as *mut c_void,
+                &mut max_cache_len as *mut _ as *mut c_void,
+                &mut sliding_window as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                launch(
+                    self.muse_target_causal_gqa_gated_fa2_bf16,
+                    (32, ((m + 63) / 64) as u32, 1),
+                    (128, 1, 1),
+                    stream,
+                    &mut params,
+                    "muse_target_causal_gqa_gated_fa2_bf16",
+                )
+            }
+        } else {
+            let mut params: [*mut c_void; 10] = [
+                &mut q as *mut _ as *mut c_void,
+                &mut k_cache as *mut _ as *mut c_void,
+                &mut v_cache as *mut _ as *mut c_void,
+                &mut gate as *mut _ as *mut c_void,
+                &mut o as *mut _ as *mut c_void,
+                &mut d_start_pos as *mut _ as *mut c_void,
+                &mut start_pos_imm as *mut _ as *mut c_void,
+                &mut m_arg as *mut _ as *mut c_void,
+                &mut max_cache_len as *mut _ as *mut c_void,
+                &mut sliding_window as *mut _ as *mut c_void,
+            ];
+            unsafe {
+                launch(
+                    self.muse_target_causal_gqa_gated_bf16,
+                    (32, m as u32, 1),
+                    (32, 1, 1),
+                    stream,
+                    &mut params,
+                    "muse_target_causal_gqa_gated_bf16",
+                )
+            }
         }
     }
 
@@ -526,6 +627,7 @@ impl PtxKernels {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn launch_quant_act(
         &self,
         stream: cudaStream_t,
@@ -535,15 +637,17 @@ impl PtxKernels {
         mut m: i32,
         mut m_pad: i32,
         mut k: i32,
+        mut inv_x_s2: f32,
     ) -> Result<()> {
         let gx = ((k >> 4) + 255) / 256;
-        let mut params: [*mut c_void; 6] = [
+        let mut params: [*mut c_void; 7] = [
             &mut x_bf16 as *mut _ as *mut c_void,
             &mut x_fp4 as *mut _ as *mut c_void,
             &mut x_scale_swz as *mut _ as *mut c_void,
             &mut m as *mut _ as *mut c_void,
             &mut m_pad as *mut _ as *mut c_void,
             &mut k as *mut _ as *mut c_void,
+            &mut inv_x_s2 as *mut _ as *mut c_void,
         ];
         unsafe {
             launch(
@@ -569,9 +673,10 @@ impl PtxKernels {
         mut m: i32,
         mut m_pad: i32,
         mut d_mlp: i32,
+        mut inv_x_s2: f32,
     ) -> Result<()> {
         let gx = ((d_mlp >> 4) + 255) / 256;
-        let mut params: [*mut c_void; 8] = [
+        let mut params: [*mut c_void; 9] = [
             &mut y_gu as *mut _ as *mut c_void,
             &mut x_fp4 as *mut _ as *mut c_void,
             &mut x_scale_swz as *mut _ as *mut c_void,
@@ -580,6 +685,7 @@ impl PtxKernels {
             &mut m as *mut _ as *mut c_void,
             &mut m_pad as *mut _ as *mut c_void,
             &mut d_mlp as *mut _ as *mut c_void,
+            &mut inv_x_s2 as *mut _ as *mut c_void,
         ];
         unsafe {
             launch(
@@ -657,8 +763,9 @@ impl PtxKernels {
         mut post_eps: f32,
         mut next_eps: f32,
         mut next_w_offset: f32,
+        mut inv_x_s2: f32,
     ) -> Result<()> {
-        let mut params: [*mut c_void; 11] = [
+        let mut params: [*mut c_void; 12] = [
             &mut sub_out as *mut _ as *mut c_void,
             &mut post_w as *mut _ as *mut c_void,
             &mut residual as *mut _ as *mut c_void,
@@ -670,6 +777,7 @@ impl PtxKernels {
             &mut post_eps as *mut _ as *mut c_void,
             &mut next_eps as *mut _ as *mut c_void,
             &mut next_w_offset as *mut _ as *mut c_void,
+            &mut inv_x_s2 as *mut _ as *mut c_void,
         ];
         unsafe {
             launch(
@@ -683,7 +791,7 @@ impl PtxKernels {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn launch_grouped_conv_batched(
         &self,
         stream: cudaStream_t,
@@ -856,7 +964,7 @@ impl PtxKernels {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn launch_noncausal_gqa_attn_batched(
         &self,
         stream: cudaStream_t,
@@ -1100,6 +1208,340 @@ impl PtxKernels {
             )
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_embed_rmsnorm(
+        &self,
+        stream: cudaStream_t,
+        mut token_ids: *const c_void,
+        mut w_fp4: *const c_void,
+        mut w_scale_fp8: *const c_void,
+        mut w_scale_2: f32,
+        mut ln_weight: *const c_void,
+        mut out_x: *mut c_void,
+        mut out_norm: *mut c_void,
+        mut m: i32,
+        mut eps: f32,
+    ) -> Result<()> {
+        let mut params: [*mut c_void; 9] = [
+            &mut token_ids as *mut _ as *mut c_void,
+            &mut w_fp4 as *mut _ as *mut c_void,
+            &mut w_scale_fp8 as *mut _ as *mut c_void,
+            &mut w_scale_2 as *mut _ as *mut c_void,
+            &mut ln_weight as *mut _ as *mut c_void,
+            &mut out_x as *mut _ as *mut c_void,
+            &mut out_norm as *mut _ as *mut c_void,
+            &mut m as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            launch(
+                self.dflash2_embed_rmsnorm_bf16,
+                (m as u32, 1, 1),
+                (416, 1, 1),
+                stream,
+                &mut params,
+                "dflash2_embed_rmsnorm_bf16",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_grouped_conv_quant_nvfp4(
+        &self,
+        stream: cudaStream_t,
+        mut in_h: *const c_void,
+        mut base_kernel: *const c_void,
+        mut proj_coeff: *const c_void,
+        mut x_fp4: *mut c_void,
+        mut x_scale_swz: *mut c_void,
+        mut m: i32,
+        mut m_pad: i32,
+        mut k_blk: i32,
+    ) -> Result<()> {
+        let mut params: [*mut c_void; 8] = [
+            &mut in_h as *mut _ as *mut c_void,
+            &mut base_kernel as *mut _ as *mut c_void,
+            &mut proj_coeff as *mut _ as *mut c_void,
+            &mut x_fp4 as *mut _ as *mut c_void,
+            &mut x_scale_swz as *mut _ as *mut c_void,
+            &mut m as *mut _ as *mut c_void,
+            &mut m_pad as *mut _ as *mut c_void,
+            &mut k_blk as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            launch(
+                self.dflash2_grouped_conv_quant_nvfp4_sm120,
+                (m_pad as u32, 1, 1),
+                (416, 1, 1),
+                stream,
+                &mut params,
+                "dflash2_grouped_conv_quant_nvfp4_sm120",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_grouped_conv_res_rmsnorm(
+        &self,
+        stream: cudaStream_t,
+        mut in_delta: *const c_void,
+        mut base_kernel: *const c_void,
+        mut proj_coeff: *const c_void,
+        mut residual: *mut c_void,
+        mut next_ln_w: *const c_void,
+        mut out_norm: *mut c_void,
+        mut m: i32,
+        mut k_blk: i32,
+        mut eps: f32,
+    ) -> Result<()> {
+        let mut params: [*mut c_void; 9] = [
+            &mut in_delta as *mut _ as *mut c_void,
+            &mut base_kernel as *mut _ as *mut c_void,
+            &mut proj_coeff as *mut _ as *mut c_void,
+            &mut residual as *mut _ as *mut c_void,
+            &mut next_ln_w as *mut _ as *mut c_void,
+            &mut out_norm as *mut _ as *mut c_void,
+            &mut m as *mut _ as *mut c_void,
+            &mut k_blk as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            launch(
+                self.dflash2_grouped_conv_res_rmsnorm_bf16,
+                (m as u32, 1, 1),
+                (416, 1, 1),
+                stream,
+                &mut params,
+                "dflash2_grouped_conv_res_rmsnorm_bf16",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_grouped_conv_res_rmsnorm_quant_nvfp4(
+        &self,
+        stream: cudaStream_t,
+        mut in_delta: *const c_void,
+        mut base_kernel: *const c_void,
+        mut proj_coeff: *const c_void,
+        mut residual: *mut c_void,
+        mut d_norm_w: *const c_void,
+        mut out_norm: *mut c_void,
+        mut x_fp4: *mut c_void,
+        mut x_scale_swz: *mut c_void,
+        mut m: i32,
+        mut m_pad: i32,
+        mut k_blk: i32,
+        mut eps: f32,
+    ) -> Result<()> {
+        let mut params: [*mut c_void; 12] = [
+            &mut in_delta as *mut _ as *mut c_void,
+            &mut base_kernel as *mut _ as *mut c_void,
+            &mut proj_coeff as *mut _ as *mut c_void,
+            &mut residual as *mut _ as *mut c_void,
+            &mut d_norm_w as *mut _ as *mut c_void,
+            &mut out_norm as *mut _ as *mut c_void,
+            &mut x_fp4 as *mut _ as *mut c_void,
+            &mut x_scale_swz as *mut _ as *mut c_void,
+            &mut m as *mut _ as *mut c_void,
+            &mut m_pad as *mut _ as *mut c_void,
+            &mut k_blk as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            launch(
+                self.dflash2_grouped_conv_res_rmsnorm_quant_nvfp4_sm120,
+                (m_pad as u32, 1, 1),
+                (416, 1, 1),
+                stream,
+                &mut params,
+                "dflash2_grouped_conv_res_rmsnorm_quant_nvfp4_sm120",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_noncausal_gqa_attn_quant_nvfp4(
+        &self,
+        stream: cudaStream_t,
+        mut q_blk: *const c_void,
+        mut k_blk: *const c_void,
+        mut v_blk: *const c_void,
+        mut k_cache: *const c_void,
+        mut v_cache: *const c_void,
+        mut x_fp4: *mut c_void,
+        mut x_scale_swz: *mut c_void,
+        mut d_ctx_len_per_req: *const c_void,
+        mut b: i32,
+        mut blk_len: i32,
+        mut m_pad: i32,
+        mut max_cache_len: i32,
+        mut sliding_window: i32,
+    ) -> Result<()> {
+        let mut params: [*mut c_void; 13] = [
+            &mut q_blk as *mut _ as *mut c_void,
+            &mut k_blk as *mut _ as *mut c_void,
+            &mut v_blk as *mut _ as *mut c_void,
+            &mut k_cache as *mut _ as *mut c_void,
+            &mut v_cache as *mut _ as *mut c_void,
+            &mut x_fp4 as *mut _ as *mut c_void,
+            &mut x_scale_swz as *mut _ as *mut c_void,
+            &mut d_ctx_len_per_req as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+            &mut blk_len as *mut _ as *mut c_void,
+            &mut m_pad as *mut _ as *mut c_void,
+            &mut max_cache_len as *mut _ as *mut c_void,
+            &mut sliding_window as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            launch(
+                self.dflash2_noncausal_gqa_attn_quant_nvfp4_sm120,
+                (32, m_pad as u32, 1),
+                (256, 1, 1),
+                stream,
+                &mut params,
+                "dflash2_noncausal_gqa_attn_quant_nvfp4_sm120",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_target_fused_post_pre_bf16(
+        &self,
+        stream: cudaStream_t,
+        mut sub_out: *const c_void,
+        mut post_w: *const c_void,
+        mut residual: *mut c_void,
+        mut next_w: *const c_void,
+        mut out_bf16: *mut c_void,
+        mut m: i32,
+        mut post_eps: f32,
+        mut next_eps: f32,
+        mut next_w_offset: f32,
+    ) -> Result<()> {
+        let mut params: [*mut c_void; 9] = [
+            &mut sub_out as *mut _ as *mut c_void,
+            &mut post_w as *mut _ as *mut c_void,
+            &mut residual as *mut _ as *mut c_void,
+            &mut next_w as *mut _ as *mut c_void,
+            &mut out_bf16 as *mut _ as *mut c_void,
+            &mut m as *mut _ as *mut c_void,
+            &mut post_eps as *mut _ as *mut c_void,
+            &mut next_eps as *mut _ as *mut c_void,
+            &mut next_w_offset as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            launch(
+                self.muse_target_fused_post_pre_bf16,
+                (m as u32, 1, 1),
+                (416, 1, 1),
+                stream,
+                &mut params,
+                "muse_target_fused_post_pre_bf16",
+            )
+        }
+    }
+
+    pub fn launch_silu_mul_bf16(
+        &self,
+        stream: cudaStream_t,
+        mut gate_up: *const c_void,
+        mut out: *mut c_void,
+        mut m: i32,
+        mut inter_dim: i32,
+        mut s_up_ratio: f32,
+    ) -> Result<()> {
+        let gx = ((inter_dim + 2047) / 2048) as u32;
+        let mut params: [*mut c_void; 5] = [
+            &mut gate_up as *mut _ as *mut c_void,
+            &mut out as *mut _ as *mut c_void,
+            &mut m as *mut _ as *mut c_void,
+            &mut inter_dim as *mut _ as *mut c_void,
+            &mut s_up_ratio as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            launch(
+                self.dflash2_silu_mul_bf16,
+                (gx, m as u32, 1),
+                (256, 1, 1),
+                stream,
+                &mut params,
+                "dflash2_silu_mul_bf16",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_w4a16_nvfp4_splitk_f32(
+        &self,
+        stream: cudaStream_t,
+        mut x: *const c_void,
+        mut w: *const c_void,
+        mut s_swz: *const c_void,
+        mut p_f32: *mut c_void,
+        mut m: i32,
+        mut n: i32,
+        mut k: i32,
+        mut split_k: i32,
+    ) -> Result<()> {
+        let gx = ((n + 31) / 32) as u32;
+        let gy = ((m + 15) / 16) as u32;
+        let gz = split_k as u32;
+        let mut params: [*mut c_void; 8] = [
+            &mut x as *mut _ as *mut c_void,
+            &mut w as *mut _ as *mut c_void,
+            &mut s_swz as *mut _ as *mut c_void,
+            &mut p_f32 as *mut _ as *mut c_void,
+            &mut m as *mut _ as *mut c_void,
+            &mut n as *mut _ as *mut c_void,
+            &mut k as *mut _ as *mut c_void,
+            &mut split_k as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            launch(
+                self.muse_w4a16_nvfp4_splitk_f32,
+                (gx, gy, gz),
+                (128, 1, 1),
+                stream,
+                &mut params,
+                "muse_w4a16_nvfp4_splitk_f32",
+            )
+        }
+    }
+
+    pub fn launch_splitk_reduce_bf16(
+        &self,
+        stream: cudaStream_t,
+        mut p_f32: *const c_void,
+        mut global_scale: f32,
+        mut y: *mut c_void,
+        mut total_elems: i32,
+        mut split_k: i32,
+    ) -> Result<()> {
+        let gx = if (total_elems & 3) == 0 {
+            ((total_elems + 1023) / 1024) as u32
+        } else {
+            ((total_elems + 255) / 256) as u32
+        };
+        let mut params: [*mut c_void; 5] = [
+            &mut p_f32 as *mut _ as *mut c_void,
+            &mut global_scale as *mut _ as *mut c_void,
+            &mut y as *mut _ as *mut c_void,
+            &mut total_elems as *mut _ as *mut c_void,
+            &mut split_k as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            launch(
+                self.muse_splitk_reduce_bf16,
+                (gx, 1, 1),
+                (256, 1, 1),
+                stream,
+                &mut params,
+                "muse_splitk_reduce_bf16",
+            )
+        }
+    }
 }
 
 impl Drop for PtxKernels {
@@ -1165,24 +1607,18 @@ mod tests {
     }
 
     #[test]
-    fn sm121_without_ptx_path_returns_actionable_error() {
-        let err = resolve_ptx_bytes(12, 1, None).unwrap_err().to_string();
-        assert!(err.contains("sm_120a"));
-        assert!(err.contains("sm_121a"));
-        assert!(err.contains("nvcc -ptx -arch=sm_121a -O3 -x cu csrc/muse_kernels.cuh -o muse_sm121a.ptx"));
-        assert!(err.contains("MUSE_PTX_PATH=./muse_sm121a.ptx"));
+    fn sm121_resolves_embedded_sm121a_ptx() {
+        let ptx = resolve_ptx_bytes(12, 1, None).expect("embedded sm_121a PTX");
+        let text = String::from_utf8_lossy(&ptx);
+        assert!(text.contains(".target sm_121a"));
 
-        // Empty override behaves the same as unset
-        let err_empty = resolve_ptx_bytes(12, 1, Some("")).unwrap_err().to_string();
-        assert!(err_empty.contains("MUSE_PTX_PATH=./muse_sm121a.ptx"));
+        let ptx_empty = resolve_ptx_bytes(12, 1, Some("")).expect("empty override uses embedded");
+        assert_eq!(ptx, ptx_empty);
     }
 
     #[test]
     fn ptx_path_override_reads_raw_ptx() {
-        let tmp = std::env::temp_dir().join(format!(
-            "muse_test_sm121a_{}.ptx",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("muse_test_sm121a_{}.ptx", std::process::id()));
         let sample = b".version 8.7\n.target sm_121a\n";
         std::fs::write(&tmp, sample).unwrap();
         let loaded = resolve_ptx_bytes(12, 1, tmp.to_str()).unwrap();

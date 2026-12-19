@@ -21,7 +21,9 @@ pub const D_KV_DIM: usize = 1024;
 pub const HEAD_DIM: usize = 128;
 pub const VOCAB_SIZE: usize = 202048;
 pub const NUM_CAPTURE: usize = 5;
-pub const CAPTURE_IDS: [usize; NUM_CAPTURE] = [1, 13, 25, 37, 49];
+// HuggingFace `hidden_states[id + 1]` is the output of decoder layers 1, 13, 25, 37, 49,
+// which is captured at the top of layers 2, 14, 26, 38, 50 before those layers execute.
+pub const CAPTURE_IDS: [usize; NUM_CAPTURE] = [2, 14, 26, 38, 50];
 
 const SLOT_BYTES: usize = 8 * 1024 * 1024; // 8 MiB per pinned staging slot
 const N_SLOTS: usize = 16; // 128 MiB total pinned ring buffer
@@ -67,8 +69,8 @@ impl SafetensorsDir {
         let mut index = HashMap::new();
 
         for (shard_idx, path) in shard_paths.iter().enumerate() {
-            let file = File::open(path)
-                .with_context(|| format!("Failed to open {}", path.display()))?;
+            let file =
+                File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
             let file_len = file
                 .metadata()
                 .with_context(|| format!("Failed to stat {}", path.display()))?
@@ -100,8 +102,20 @@ impl SafetensorsDir {
                     }
                     if let Some(offsets) = v.get("data_offsets").and_then(|o| o.as_array()) {
                         if offsets.len() == 2 {
-                            let a = offsets[0].as_u64().unwrap_or(0);
-                            let b = offsets[1].as_u64().unwrap_or(0);
+                            let a = offsets[0].as_u64().ok_or_else(|| {
+                                anyhow!(
+                                    "Invalid non-u64 start offset for tensor '{}' in {}",
+                                    k,
+                                    path.display()
+                                )
+                            })?;
+                            let b = offsets[1].as_u64().ok_or_else(|| {
+                                anyhow!(
+                                    "Invalid non-u64 end offset for tensor '{}' in {}",
+                                    k,
+                                    path.display()
+                                )
+                            })?;
                             if b < a {
                                 bail!(
                                     "Invalid data_offsets [{}, {}] for tensor '{}' in {}",
@@ -159,21 +173,25 @@ impl SafetensorsDir {
         Ok(f32::from_le_bytes(buf))
     }
 
+    pub fn read_f32_scalar_opt(&self, name: &str) -> Result<Option<f32>> {
+        if !self.index.contains_key(name) {
+            return Ok(None);
+        }
+        self.read_f32_scalar(name).map(Some)
+    }
+
     #[inline]
     fn read_exact_at(&self, shard_idx: usize, file_offset: u64, dst: &mut [u8]) -> Result<()> {
         let shard = &self.shards[shard_idx];
         debug_assert!(file_offset + dst.len() as u64 <= shard.file_len);
-        shard
-            .file
-            .read_exact_at(dst, file_offset)
-            .with_context(|| {
-                format!(
-                    "pread failed on shard {} at offset {} ({} bytes)",
-                    shard_idx,
-                    file_offset,
-                    dst.len()
-                )
-            })
+        shard.file.read_exact_at(dst, file_offset).with_context(|| {
+            format!(
+                "pread failed on shard {} at offset {} ({} bytes)",
+                shard_idx,
+                file_offset,
+                dst.len()
+            )
+        })
     }
 }
 
@@ -182,6 +200,7 @@ pub struct Nvfp4Weight {
     pub s: Option<DeviceBuf>,
     pub s_swz: Option<DeviceBuf>,
     pub s2: f32,
+    pub x_s2: f32,
 }
 
 pub struct TargetLayer {
@@ -260,6 +279,7 @@ struct DeferredNvfp4 {
     s: Option<DeferredBuf>,
     s_swz: Option<DeferredBuf>,
     s2: f32,
+    x_s2: f32,
 }
 
 impl DeferredNvfp4 {
@@ -275,6 +295,7 @@ impl DeferredNvfp4 {
                 None => None,
             },
             s2: self.s2,
+            x_s2: self.x_s2,
         })
     }
 }
@@ -502,6 +523,7 @@ impl LoadPlanner {
                 s: Some(s),
                 s_swz: None,
                 s2,
+                x_s2: 1.0,
             })
         } else {
             let tr_s = st.tensor_ref(&format!("{}.weight_scale", prefix))?;
@@ -534,6 +556,7 @@ impl LoadPlanner {
                 s: None,
                 s_swz: Some(s_swz),
                 s2,
+                x_s2: 1.0,
             })
         }
     }
@@ -622,6 +645,7 @@ impl LoadPlanner {
                 s: None,
                 s_swz: Some(s_swz),
                 s2,
+                x_s2: 1.0,
             },
             s2_out,
         ))
@@ -662,13 +686,7 @@ impl LoadPlanner {
 /// Bit-identical to `host_swizzle_128x4_off(r, c, s_pad) =
 ///   (tile_r * (s_pad >> 2) + tile_c) * 512 + (r_in & 31) * 16 + (r_in >> 5) * 4 + c_in`.
 #[inline]
-fn swizzle_128x4_chunk(
-    raw: &[u8],
-    dst: &mut [u8],
-    valid_rows: usize,
-    s_cols: usize,
-    s_pad: usize,
-) {
+fn swizzle_128x4_chunk(raw: &[u8], dst: &mut [u8], valid_rows: usize, s_cols: usize, s_pad: usize) {
     let n_tile_c = s_pad >> 2;
     let strip_bytes = n_tile_c * 512; // == 128 * s_pad
     let n_tile_r = dst.len() / strip_bytes;
@@ -1277,19 +1295,23 @@ impl ModelWeights {
                 Q_DIM,
                 true,
             )?;
-            let (mlp_gu_proj, s2_gu) = planner.plan_fused_nvfp4(
+            let (mut mlp_gu_proj, s2_gu) = planner.plan_fused_nvfp4(
                 &st_target,
                 MODEL_TARGET,
-                &[
-                    format!("{}.mlp.gate_proj", p),
-                    format!("{}.mlp.up_proj", p),
-                ],
+                &[format!("{}.mlp.gate_proj", p), format!("{}.mlp.up_proj", p)],
                 &[D_MLP, D_MLP],
                 D_MODEL,
                 &mut vram_t,
             )?;
+            if let Some(xs2) =
+                st_target.read_f32_scalar_opt(&format!("{}.mlp.gate_proj.input_scale", p))?
+            {
+                if xs2.is_finite() && xs2 > 0.0 {
+                    mlp_gu_proj.x_s2 = xs2;
+                }
+            }
             let s_up_ratio = s2_gu[1] / s2_gu[0];
-            let mlp_down = planner.plan_nvfp4(
+            let mut mlp_down = planner.plan_nvfp4(
                 &st_target,
                 MODEL_TARGET,
                 &format!("{}.mlp.down_proj", p),
@@ -1298,6 +1320,13 @@ impl ModelWeights {
                 D_MLP,
                 true,
             )?;
+            if let Some(xs2) =
+                st_target.read_f32_scalar_opt(&format!("{}.mlp.down_proj.input_scale", p))?
+            {
+                if xs2.is_finite() && xs2 > 0.0 {
+                    mlp_down.x_s2 = xs2;
+                }
+            }
 
             d_t_layers.push(DeferredTargetLayer {
                 input_ln,
@@ -1449,10 +1478,7 @@ impl ModelWeights {
             let (mlp_gu_proj, s2_gu) = planner.plan_fused_nvfp4(
                 &st_draft,
                 MODEL_DRAFT,
-                &[
-                    format!("{}.mlp.gate_proj", p),
-                    format!("{}.mlp.up_proj", p),
-                ],
+                &[format!("{}.mlp.gate_proj", p), format!("{}.mlp.up_proj", p)],
                 &[D_MLP, D_MLP],
                 D_MODEL,
                 &mut vram_d,
