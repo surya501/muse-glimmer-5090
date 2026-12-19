@@ -11,14 +11,42 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use tokenizers::Tokenizer;
 
 const MODEL_ID: &str = "muse-glimmer-1.5-30b-nvfp4";
+const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+const SSE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Clone, Copy)]
+struct RequestLimits {
+    cache_cap: usize,
+    k_blk: usize,
+    max_prompt_len: usize,
+}
+
+impl RequestLimits {
+    fn new(cache_cap: usize, k_blk: usize, max_prompt_len: usize) -> Self {
+        Self {
+            cache_cap,
+            k_blk,
+            max_prompt_len,
+        }
+    }
+
+    fn effective_max_prompt_tokens(self) -> usize {
+        let kv_limit = self.cache_cap.saturating_sub(self.k_blk);
+        if self.max_prompt_len > 0 {
+            kv_limit.min(self.max_prompt_len)
+        } else {
+            kv_limit
+        }
+    }
+}
 
 pub struct ServeOptions {
     pub target: PathBuf,
@@ -137,6 +165,148 @@ enum TokenEvent {
     Error(String),
 }
 
+/// Shared cooperative cancellation flag between an HTTP/SSE request handler
+/// and the GPU scheduler / active decode slot.
+#[derive(Clone)]
+struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+/// RAII guard for an active HTTP/SSE client request.
+/// On any exit path (normal finish, client disconnect, write error, timeout, or panic),
+/// `Drop` always decrements `active_http_requests` and—unless marked completed—signals
+/// cancellation to the GPU worker and increments `requests_cancelled`.
+struct RequestCancelGuard {
+    cancel: CancelToken,
+    metrics: Arc<ServerMetrics>,
+    completed: bool,
+}
+
+impl RequestCancelGuard {
+    fn acquire(cancel: CancelToken, metrics: Arc<ServerMetrics>) -> Self {
+        metrics.active_http_requests.fetch_add(1, Ordering::Relaxed);
+        Self {
+            cancel,
+            metrics,
+            completed: false,
+        }
+    }
+
+    fn mark_completed(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for RequestCancelGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.cancel.cancel();
+            self.metrics
+                .requests_cancelled
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        self.metrics
+            .active_http_requests
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Lightweight RAII guard that signals cancellation if a helper thread unwinds unexpectedly.
+struct CancelOnDrop {
+    cancel: CancelToken,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(cancel: CancelToken) -> Self {
+        Self {
+            cancel,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.cancel();
+        }
+    }
+}
+
+/// RAII guard tracking a request waiting in the GPU admission queue.
+/// Guarantees `metrics.queued_requests` is decremented whether the request is
+/// admitted, cancelled, rejected on send failure, or dropped on worker exit/panic.
+struct QueuedRequestGuard {
+    metrics: Arc<ServerMetrics>,
+}
+
+impl QueuedRequestGuard {
+    fn acquire(metrics: Arc<ServerMetrics>) -> Self {
+        metrics.queued_requests.fetch_add(1, Ordering::Relaxed);
+        Self { metrics }
+    }
+}
+
+impl Drop for QueuedRequestGuard {
+    fn drop(&mut self) {
+        self.metrics.queued_requests.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// RAII guard for an active GPU decode slot.
+/// Guarantees `metrics.active_slots` is always decremented on normal completion,
+/// client disconnect, decode error, worker shutdown, or panic unwind.
+struct ActiveSlotGuard {
+    cancel: CancelToken,
+    metrics: Arc<ServerMetrics>,
+    finished: bool,
+}
+
+impl ActiveSlotGuard {
+    fn acquire(cancel: CancelToken, metrics: Arc<ServerMetrics>) -> Self {
+        metrics.active_slots.fetch_add(1, Ordering::Relaxed);
+        Self {
+            cancel,
+            metrics,
+            finished: false,
+        }
+    }
+
+    fn mark_finished(&mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for ActiveSlotGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.cancel.cancel();
+        }
+        self.metrics.active_slots.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct PendingRequest {
     prompt_ids: Vec<i32>,
     max_tokens: usize,
@@ -144,7 +314,9 @@ struct PendingRequest {
     parse_channels: bool,
     tools: Vec<ToolDefinition>,
     arrived_at: Instant,
+    cancel: CancelToken,
     tx: mpsc::Sender<TokenEvent>,
+    _queue_guard: QueuedRequestGuard,
 }
 
 struct ActiveSlot {
@@ -156,16 +328,20 @@ struct ActiveSlot {
     stops: Vec<String>,
     parse_channels: bool,
     tools: Vec<ToolDefinition>,
+    cancel: CancelToken,
     tx: mpsc::Sender<TokenEvent>,
+    guard: ActiveSlotGuard,
 }
 
 struct ServerMetrics {
     started_at: Instant,
     slot_capacity: usize,
     active_slots: AtomicUsize,
+    active_http_requests: AtomicUsize,
     queued_requests: AtomicUsize,
     requests_ok: AtomicU64,
     requests_err: AtomicU64,
+    requests_cancelled: AtomicU64,
     prompt_tokens_total: AtomicU64,
     generated_tokens_total: AtomicU64,
     ttft_us_sum: AtomicU64,
@@ -183,9 +359,11 @@ impl ServerMetrics {
             started_at: Instant::now(),
             slot_capacity,
             active_slots: AtomicUsize::new(0),
+            active_http_requests: AtomicUsize::new(0),
             queued_requests: AtomicUsize::new(0),
             requests_ok: AtomicU64::new(0),
             requests_err: AtomicU64::new(0),
+            requests_cancelled: AtomicU64::new(0),
             prompt_tokens_total: AtomicU64::new(0),
             generated_tokens_total: AtomicU64::new(0),
             ttft_us_sum: AtomicU64::new(0),
@@ -201,9 +379,11 @@ impl ServerMetrics {
     fn render_prometheus(&self) -> String {
         let uptime = self.started_at.elapsed().as_secs_f64();
         let active = self.active_slots.load(Ordering::Relaxed);
+        let active_http = self.active_http_requests.load(Ordering::Relaxed);
         let queued = self.queued_requests.load(Ordering::Relaxed);
         let req_ok = self.requests_ok.load(Ordering::Relaxed);
         let req_err = self.requests_err.load(Ordering::Relaxed);
+        let req_cancelled = self.requests_cancelled.load(Ordering::Relaxed);
         let prompt_toks = self.prompt_tokens_total.load(Ordering::Relaxed);
         let gen_toks = self.generated_tokens_total.load(Ordering::Relaxed);
         let ttft_s = self.ttft_us_sum.load(Ordering::Relaxed) as f64 * 1e-6;
@@ -230,6 +410,9 @@ impl ServerMetrics {
              # HELP muse_requests_active Currently active GPU decode slots.\n\
              # TYPE muse_requests_active gauge\n\
              muse_requests_active {active}\n\
+             # HELP muse_http_requests_active Currently active HTTP/SSE inference handlers.\n\
+             # TYPE muse_http_requests_active gauge\n\
+             muse_http_requests_active {active_http}\n\
              # HELP muse_requests_queued Requests waiting in the admission queue.\n\
              # TYPE muse_requests_queued gauge\n\
              muse_requests_queued {queued}\n\
@@ -237,6 +420,7 @@ impl ServerMetrics {
              # TYPE muse_requests_total counter\n\
              muse_requests_total{{status=\"ok\"}} {req_ok}\n\
              muse_requests_total{{status=\"error\"}} {req_err}\n\
+             muse_requests_total{{status=\"cancelled\"}} {req_cancelled}\n\
              # HELP muse_tokens_prompt_total Total prompt tokens processed.\n\
              # TYPE muse_tokens_prompt_total counter\n\
              muse_tokens_prompt_total {prompt_toks}\n\
@@ -363,6 +547,14 @@ fn split_thinking_channels(raw: &str, tools: &[ToolDefinition]) -> (String, Stri
 }
 
 impl ActiveSlot {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    fn mark_finished(&mut self) {
+        self.guard.mark_finished();
+    }
+
     fn final_finish_reason(&self, base_reason: &'static str) -> &'static str {
         if self.emitted_tool_calls > 0 && base_reason == "stop" {
             "tool_calls"
@@ -372,10 +564,16 @@ impl ActiveSlot {
     }
 
     fn push_token(&mut self, tok: i32, eos_ids: &[i32], tokenizer: &Tokenizer) -> bool {
+        if self.is_cancelled() {
+            return false;
+        }
         if eos_ids.contains(&tok) {
             return true;
         }
-        self.emitted_u32.push(tok as u32);
+        let Ok(tok_u32) = u32::try_from(tok) else {
+            return false;
+        };
+        self.emitted_u32.push(tok_u32);
         if self.parse_channels {
             if let Ok(raw) = tokenizer.decode(&self.emitted_u32, false) {
                 if raw.ends_with('\u{FFFD}') {
@@ -456,18 +654,28 @@ impl ActiveSlot {
 }
 
 /// Streaming `Read` adapter over an `mpsc::Receiver<Vec<u8>>` for chunked SSE responses.
+/// Owns `RequestCancelGuard` so client disconnect, socket write error, or panic drops
+/// the guard immediately and cancels the backing GPU slot.
 struct ChannelReader {
     rx: mpsc::Receiver<Vec<u8>>,
     buf: Vec<u8>,
     pos: usize,
+    stream_finished: Arc<AtomicBool>,
+    guard: RequestCancelGuard,
 }
 
 impl ChannelReader {
-    fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
+    fn new(
+        rx: mpsc::Receiver<Vec<u8>>,
+        stream_finished: Arc<AtomicBool>,
+        guard: RequestCancelGuard,
+    ) -> Self {
         Self {
             rx,
             buf: Vec::new(),
             pos: 0,
+            stream_finished,
+            guard,
         }
     }
 }
@@ -481,7 +689,12 @@ impl Read for ChannelReader {
                     self.buf = chunk;
                     self.pos = 0;
                 }
-                Err(_) => return Ok(0),
+                Err(_) => {
+                    if self.stream_finished.load(Ordering::Acquire) {
+                        self.guard.mark_completed();
+                    }
+                    return Ok(0);
+                }
             }
         }
         let n = (self.buf.len() - self.pos).min(out.len());
@@ -489,6 +702,84 @@ impl Read for ChannelReader {
         self.pos += n;
         Ok(n)
     }
+}
+
+#[derive(Debug)]
+enum BodyReadError {
+    TooLarge { max_bytes: usize },
+    InvalidUtf8(std::string::FromUtf8Error),
+    Io(io::Error),
+}
+
+/// Read an HTTP request body up to `max_bytes` bytes and validate UTF-8.
+/// Checks both the declared `Content-Length` (if present) and the actual stream length
+/// so chunked or spoofed payloads cannot OOM host memory.
+fn read_bounded_body<R: Read>(
+    reader: R,
+    content_length: Option<usize>,
+    max_bytes: usize,
+) -> std::result::Result<String, BodyReadError> {
+    if let Some(len) = content_length {
+        if len > max_bytes {
+            return Err(BodyReadError::TooLarge { max_bytes });
+        }
+    }
+    let prealloc = content_length.unwrap_or(0).min(max_bytes).min(64 * 1024);
+    let mut buf = Vec::with_capacity(prealloc);
+    let limit = (max_bytes as u64).saturating_add(1);
+    reader
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(BodyReadError::Io)?;
+    if buf.len() > max_bytes {
+        return Err(BodyReadError::TooLarge { max_bytes });
+    }
+    String::from_utf8(buf).map_err(BodyReadError::InvalidUtf8)
+}
+
+fn validate_chat_messages(messages: &[ChatMessage]) -> std::result::Result<(), String> {
+    if messages.is_empty() {
+        return Err("`messages` must be non-empty".to_string());
+    }
+    for (idx, msg) in messages.iter().enumerate() {
+        if msg.role.trim().is_empty() {
+            return Err(format!("`messages[{}].role` must be non-empty", idx));
+        }
+    }
+    Ok(())
+}
+
+/// Validate tokenized prompt length against KV `cache_cap` and `k_blk`,
+/// and validate/clamp `max_tokens` to the remaining KV cache budget
+/// (`cache_cap - prompt_tokens`) so generation can never overflow GPU KV cache.
+fn validate_prompt_and_max_tokens(
+    prompt_tokens: usize,
+    requested_max_tokens: Option<usize>,
+    default_max_tokens: usize,
+    limits: RequestLimits,
+) -> std::result::Result<usize, String> {
+    if prompt_tokens == 0 {
+        return Err("Prompt tokenized to 0 tokens".to_string());
+    }
+    if let Some(0) = requested_max_tokens {
+        return Err("`max_tokens` must be >= 1".to_string());
+    }
+    let max_prompt = limits.effective_max_prompt_tokens();
+    if prompt_tokens >= limits.cache_cap || prompt_tokens > max_prompt {
+        return Err(format!(
+            "Prompt length ({} tokens) exceeds maximum allowed ({} tokens; cache_cap={}, k_blk={})",
+            prompt_tokens, max_prompt, limits.cache_cap, limits.k_blk
+        ));
+    }
+    let remaining_budget = limits.cache_cap.saturating_sub(prompt_tokens);
+    if remaining_budget == 0 {
+        return Err(format!(
+            "Prompt length ({} tokens) leaves no remaining KV cache budget (cache_cap={})",
+            prompt_tokens, limits.cache_cap
+        ));
+    }
+    let raw_max = requested_max_tokens.unwrap_or(default_max_tokens).max(1);
+    Ok(raw_max.min(remaining_budget))
 }
 
 fn unix_ts() -> u64 {
@@ -678,6 +969,10 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("Failed to load tokenizer.json: {}", e))?,
     );
 
+    let effective_max_prompt = opts
+        .max_prompt_len
+        .min(opts.cache_cap.saturating_sub(opts.k_blk));
+    let request_limits = RequestLimits::new(opts.cache_cap, opts.k_blk, effective_max_prompt);
     let cfg = EngineConfig {
         target_dir: opts.target.clone(),
         draft_dir: opts.draft.clone(),
@@ -685,7 +980,7 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
         k_blk: opts.k_blk,
         dspark_budget: opts.dspark_budget,
         cache_cap: opts.cache_cap,
-        max_prompt_len: opts.max_prompt_len.min(opts.cache_cap.saturating_sub(opts.k_blk)),
+        max_prompt_len: effective_max_prompt,
     };
 
     let (req_tx, req_rx) = mpsc::channel::<PendingRequest>();
@@ -728,28 +1023,47 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
                      req: PendingRequest,
                      eos_ids: &[i32],
                      tokenizer: &Tokenizer,
-                     metrics: &ServerMetrics| {
-            metrics.queued_requests.fetch_sub(1, Ordering::Relaxed);
-            let prompt_tokens = req.prompt_ids.len();
-            match engine.prefill_slot_for_serve(b, &req.prompt_ids, eos_ids, req.max_tokens) {
+                     metrics: &Arc<ServerMetrics>| {
+            let PendingRequest {
+                prompt_ids,
+                max_tokens,
+                stops,
+                parse_channels,
+                tools,
+                arrived_at,
+                cancel,
+                tx,
+                _queue_guard,
+            } = req;
+            drop(_queue_guard);
+
+            // Skip GPU prefill entirely if the client disconnected while queued.
+            if cancel.is_cancelled() {
+                return;
+            }
+
+            let prompt_tokens = prompt_ids.len();
+            match engine.prefill_slot_for_serve(b, &prompt_ids, eos_ids, max_tokens) {
                 Ok((tok0_opt, finish_opt)) => {
                     metrics
                         .prompt_tokens_total
                         .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
-                    let ttft_us = req.arrived_at.elapsed().as_micros() as u64;
+                    let ttft_us = arrived_at.elapsed().as_micros() as u64;
                     metrics.ttft_us_sum.fetch_add(ttft_us, Ordering::Relaxed);
                     metrics.ttft_count.fetch_add(1, Ordering::Relaxed);
 
                     let mut active = ActiveSlot {
                         prompt_tokens,
-                        emitted_u32: Vec::with_capacity(req.max_tokens.min(1024)),
+                        emitted_u32: Vec::with_capacity(max_tokens.min(1024)),
                         prev_text: String::new(),
                         prev_reasoning: String::new(),
                         emitted_tool_calls: 0,
-                        stops: req.stops,
-                        parse_channels: req.parse_channels,
-                        tools: req.tools,
-                        tx: req.tx,
+                        stops,
+                        parse_channels,
+                        tools,
+                        cancel: cancel.clone(),
+                        tx,
+                        guard: ActiveSlotGuard::acquire(cancel, Arc::clone(metrics)),
                     };
                     let mut stopped_early = false;
                     if let Some(tok0) = tok0_opt {
@@ -761,28 +1075,34 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
                         }
                     }
                     if let Some(reason) = finish_opt {
-                        metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
-                        let _ = active.tx.send(TokenEvent::Finished {
-                            finish_reason: active.final_finish_reason(reason),
-                            prompt_tokens,
-                            completion_tokens: active.emitted_u32.len(),
-                        });
+                        active.mark_finished();
+                        if !active.is_cancelled() {
+                            metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
+                            let _ = active.tx.send(TokenEvent::Finished {
+                                finish_reason: active.final_finish_reason(reason),
+                                prompt_tokens,
+                                completion_tokens: active.emitted_u32.len(),
+                            });
+                        }
                     } else if stopped_early {
-                        metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
-                        let _ = active.tx.send(TokenEvent::Finished {
-                            finish_reason: active.final_finish_reason("stop"),
-                            prompt_tokens,
-                            completion_tokens: active.emitted_u32.len(),
-                        });
+                        engine.mark_slot_done(b);
+                        active.mark_finished();
+                        if !active.is_cancelled() {
+                            metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
+                            let _ = active.tx.send(TokenEvent::Finished {
+                                finish_reason: active.final_finish_reason("stop"),
+                                prompt_tokens,
+                                completion_tokens: active.emitted_u32.len(),
+                            });
+                        }
                     } else {
-                        slot_max_new[b] = req.max_tokens;
+                        slot_max_new[b] = max_tokens;
                         slots[b] = Some(active);
-                        metrics.active_slots.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 Err(e) => {
                     metrics.requests_err.fetch_add(1, Ordering::Relaxed);
-                    let _ = req.tx.send(TokenEvent::Error(e.to_string()));
+                    let _ = tx.send(TokenEvent::Error(e.to_string()));
                 }
             }
         };
@@ -808,25 +1128,26 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
             }
 
             // Fill any other free slots non-blockingly so concurrent requests batch immediately.
-            for b in 0..b_count {
-                if engine.is_slot_free(b) && slots[b].is_none() {
-                    match req_rx.try_recv() {
-                        Ok(req) => {
-                            admit(
-                                &mut engine,
-                                &mut slots,
-                                &mut slot_max_new,
-                                b,
-                                req,
-                                &eos_ids,
-                                &worker_tok,
-                                &worker_metrics,
-                            );
-                        }
-                        Err(mpsc::TryRecvError::Empty) => break,
-                        Err(mpsc::TryRecvError::Disconnected) => return,
-                    }
-                }
+            let mut admit_state = (&mut engine, &mut slots, &mut slot_max_new);
+            if !fill_free_slots(
+                b_count,
+                &req_rx,
+                &mut admit_state,
+                |(eng, sl, _), b| eng.is_slot_free(b) && sl[b].is_none(),
+                |(eng, sl, max_new), b, req| {
+                    admit(
+                        eng,
+                        sl,
+                        max_new,
+                        b,
+                        req,
+                        &eos_ids,
+                        &worker_tok,
+                        &worker_metrics,
+                    );
+                },
+            ) {
+                return;
             }
 
             if !engine.has_active_slots() {
@@ -861,23 +1182,25 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
                         .fetch_add(outcome.verified_slots as u64, Ordering::Relaxed);
 
                     for (b, reason) in outcome.finished {
-                        if let Some(slot) = slots[b].take() {
-                            worker_metrics.active_slots.fetch_sub(1, Ordering::Relaxed);
-                            worker_metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
-                            let final_reason = slot.final_finish_reason(reason);
-                            let _ = slot.tx.send(TokenEvent::Finished {
-                                finish_reason: final_reason,
-                                prompt_tokens: slot.prompt_tokens,
-                                completion_tokens: slot.emitted_u32.len(),
-                            });
+                        if let Some(mut slot) = slots[b].take() {
+                            slot.mark_finished();
+                            if !slot.is_cancelled() {
+                                worker_metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
+                                let final_reason = slot.final_finish_reason(reason);
+                                let _ = slot.tx.send(TokenEvent::Finished {
+                                    finish_reason: final_reason,
+                                    prompt_tokens: slot.prompt_tokens,
+                                    completion_tokens: slot.emitted_u32.len(),
+                                });
+                            }
                         }
                     }
                 }
                 Err(e) => {
                     eprintln!("[serve] GPU decode round error: {:#}", e);
+                    engine.abort_all_slots();
                     for slot_opt in slots.iter_mut() {
                         if let Some(slot) = slot_opt.take() {
-                            worker_metrics.active_slots.fetch_sub(1, Ordering::Relaxed);
                             worker_metrics.requests_err.fetch_add(1, Ordering::Relaxed);
                             let _ = slot.tx.send(TokenEvent::Error(e.to_string()));
                         }
@@ -917,10 +1240,33 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
         let tok = Arc::clone(&tokenizer);
         let ctr = Arc::clone(&req_counter);
         let met = Arc::clone(&metrics);
-        thread::spawn(move || handle_http_request(request, tx, tok, ctr, met));
+        let limits = request_limits;
+        thread::spawn(move || handle_http_request(request, tx, tok, ctr, met, limits));
     }
 
     Ok(())
+}
+
+/// Drain `rx` non-blockingly into any free slots, looping per slot so already-cancelled or
+/// immediately-finished requests do not leave a slot empty for a full decode round.
+/// Returns `false` if the request channel is disconnected.
+fn fill_free_slots<S, T>(
+    b_count: usize,
+    rx: &mpsc::Receiver<T>,
+    state: &mut S,
+    mut is_free: impl FnMut(&S, usize) -> bool,
+    mut admit_slot: impl FnMut(&mut S, usize, T),
+) -> bool {
+    'fill: for b in 0..b_count {
+        while is_free(state, b) {
+            match rx.try_recv() {
+                Ok(req) => admit_slot(state, b, req),
+                Err(mpsc::TryRecvError::Empty) => break 'fill,
+                Err(mpsc::TryRecvError::Disconnected) => return false,
+            }
+        }
+    }
+    true
 }
 
 fn handle_http_request(
@@ -929,6 +1275,7 @@ fn handle_http_request(
     tokenizer: Arc<Tokenizer>,
     counter: Arc<AtomicU64>,
     metrics: Arc<ServerMetrics>,
+    limits: RequestLimits,
 ) {
     let url = req.url().split('?').next().unwrap_or(req.url()).to_string();
     let method = req.method().clone();
@@ -996,18 +1343,36 @@ fn handle_http_request(
         return;
     }
 
-    let mut body = String::new();
-    if let Err(e) = req.as_reader().read_to_string(&mut body) {
-        metrics.requests_err.fetch_add(1, Ordering::Relaxed);
-        send_error(req, 400, format!("Failed to read request body: {}", e));
-        return;
-    }
+    let content_len = req.body_length();
+    let body = match read_bounded_body(req.as_reader(), content_len, MAX_REQUEST_BODY_BYTES) {
+        Ok(b) => b,
+        Err(BodyReadError::TooLarge { max_bytes }) => {
+            metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+            send_error(
+                req,
+                413,
+                format!("Request body exceeds maximum allowed size of {} bytes", max_bytes),
+            );
+            return;
+        }
+        Err(BodyReadError::InvalidUtf8(e)) => {
+            metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+            send_error(req, 400, format!("Request body is not valid UTF-8: {}", e));
+            return;
+        }
+        Err(BodyReadError::Io(e)) => {
+            metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+            send_error(req, 400, format!("Failed to read request body: {}", e));
+            return;
+        }
+    };
 
     let is_chat = url == "/v1/chat/completions";
     let (
         model_name,
         prompt_str,
-        max_tokens,
+        requested_max_tokens,
+        default_max_tokens,
         stream,
         include_usage,
         stops,
@@ -1017,9 +1382,14 @@ fn handle_http_request(
     ) = if is_chat {
         match serde_json::from_str::<ChatCompletionRequest>(&body) {
             Ok(parsed) => {
-                if parsed.messages.is_empty() {
+                if let Err(msg) = validate_chat_messages(&parsed.messages) {
                     metrics.requests_err.fetch_add(1, Ordering::Relaxed);
-                    send_error(req, 400, "`messages` must be non-empty");
+                    send_error(req, 400, msg);
+                    return;
+                }
+                if parsed.max_completion_tokens == Some(0) || parsed.max_tokens == Some(0) {
+                    metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+                    send_error(req, 400, "`max_tokens` must be >= 1");
                     return;
                 }
                 let reasoning_strength = match parse_reasoning_effort(parsed.reasoning_effort.as_deref()) {
@@ -1038,10 +1408,7 @@ fn handle_http_request(
                         return;
                     }
                 };
-                let max_tok = parsed
-                    .max_completion_tokens
-                    .or(parsed.max_tokens)
-                    .unwrap_or(512);
+                let req_max_tok = parsed.max_completion_tokens.or(parsed.max_tokens);
                 let stops = parsed.stop.map(|s| s.into_vec()).unwrap_or_default();
                 let inc_usage = parsed.stream_options.map(|o| o.include_usage).unwrap_or(false);
                 let prompt = format_chat_prompt(&parsed.messages, reasoning_strength, &resolved_tools);
@@ -1049,7 +1416,8 @@ fn handle_http_request(
                 (
                     parsed.model.unwrap_or_else(|| MODEL_ID.to_string()),
                     prompt,
-                    max_tok,
+                    req_max_tok,
+                    512usize,
                     parsed.stream,
                     inc_usage,
                     stops,
@@ -1067,12 +1435,23 @@ fn handle_http_request(
     } else {
         match serde_json::from_str::<CompletionRequest>(&body) {
             Ok(parsed) => {
+                if parsed.prompt.is_empty() {
+                    metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+                    send_error(req, 400, "`prompt` must be non-empty");
+                    return;
+                }
+                if parsed.max_tokens == Some(0) {
+                    metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+                    send_error(req, 400, "`max_tokens` must be >= 1");
+                    return;
+                }
                 let stops = parsed.stop.map(|s| s.into_vec()).unwrap_or_default();
                 let inc_usage = parsed.stream_options.map(|o| o.include_usage).unwrap_or(false);
                 (
                     parsed.model.unwrap_or_else(|| MODEL_ID.to_string()),
                     parsed.prompt,
-                    parsed.max_tokens.unwrap_or(256),
+                    parsed.max_tokens,
+                    256usize,
                     parsed.stream,
                     inc_usage,
                     stops,
@@ -1113,14 +1492,24 @@ fn handle_http_request(
         }
     };
     let prompt_ids: Vec<i32> = enc.get_ids().iter().map(|&id| id as i32).collect();
-    if prompt_ids.is_empty() {
-        metrics.requests_err.fetch_add(1, Ordering::Relaxed);
-        send_error(req, 400, "Prompt tokenized to 0 tokens");
-        return;
-    }
+    let max_tokens = match validate_prompt_and_max_tokens(
+        prompt_ids.len(),
+        requested_max_tokens,
+        default_max_tokens,
+        limits,
+    ) {
+        Ok(v) => v,
+        Err(msg) => {
+            metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+            send_error(req, 400, msg);
+            return;
+        }
+    };
 
+    let cancel_token = CancelToken::new();
+    let mut req_guard = RequestCancelGuard::acquire(cancel_token.clone(), Arc::clone(&metrics));
+    let queue_guard = QueuedRequestGuard::acquire(Arc::clone(&metrics));
     let (tok_tx, tok_rx) = mpsc::channel::<TokenEvent>();
-    metrics.queued_requests.fetch_add(1, Ordering::Relaxed);
     if worker_tx
         .send(PendingRequest {
             prompt_ids,
@@ -1129,11 +1518,13 @@ fn handle_http_request(
             parse_channels,
             tools,
             arrived_at: Instant::now(),
+            cancel: cancel_token.clone(),
             tx: tok_tx,
+            _queue_guard: queue_guard,
         })
         .is_err()
     {
-        metrics.queued_requests.fetch_sub(1, Ordering::Relaxed);
+        req_guard.mark_completed();
         metrics.requests_err.fetch_add(1, Ordering::Relaxed);
         send_error(req, 503, "Inference worker is not running");
         return;
@@ -1150,8 +1541,12 @@ fn handle_http_request(
         let (sse_tx, sse_rx) = mpsc::channel::<Vec<u8>>();
         let model_clone = model_name.clone();
         let req_id_clone = req_id.clone();
+        let stream_finished = Arc::new(AtomicBool::new(false));
+        let stream_finished_writer = Arc::clone(&stream_finished);
+        let sse_cancel = cancel_token.clone();
 
         thread::spawn(move || {
+            let mut panic_guard = CancelOnDrop::new(sse_cancel.clone());
             if is_chat {
                 let first = serde_json::json!({
                     "id": req_id_clone,
@@ -1172,146 +1567,176 @@ fn handle_http_request(
                 }
             }
 
-            while let Ok(ev) = tok_rx.recv() {
-                match ev {
-                    TokenEvent::ReasoningDelta(text) => {
-                        let chunk = serde_json::json!({
-                            "id": req_id_clone,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_clone,
-                            "choices": [{
-                                "index": 0,
-                                "delta": { "reasoning_content": text },
-                                "finish_reason": null
-                            }]
-                        });
-                        if sse_tx
-                            .send(format!("data: {}\n\n", chunk).into_bytes())
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    TokenEvent::ToolCall { index, call } => {
-                        let chunk = serde_json::json!({
-                            "id": req_id_clone,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_clone,
-                            "choices": [{
-                                "index": 0,
-                                "delta": {
-                                    "tool_calls": [call.to_openai_delta_json(index)]
-                                },
-                                "finish_reason": null
-                            }]
-                        });
-                        if sse_tx
-                            .send(format!("data: {}\n\n", chunk).into_bytes())
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    TokenEvent::Delta(text) => {
-                        let chunk = if is_chat {
-                            serde_json::json!({
+            loop {
+                match tok_rx.recv_timeout(SSE_POLL_INTERVAL) {
+                    Ok(ev) => match ev {
+                        TokenEvent::ReasoningDelta(text) => {
+                            let chunk = serde_json::json!({
                                 "id": req_id_clone,
                                 "object": "chat.completion.chunk",
                                 "created": created,
                                 "model": model_clone,
                                 "choices": [{
                                     "index": 0,
-                                    "delta": { "content": text },
+                                    "delta": { "reasoning_content": text },
                                     "finish_reason": null
                                 }]
-                            })
-                        } else {
-                            serde_json::json!({
-                                "id": req_id_clone,
-                                "object": "text_completion",
-                                "created": created,
-                                "model": model_clone,
-                                "choices": [{
-                                    "index": 0,
-                                    "text": text,
-                                    "finish_reason": null
-                                }]
-                            })
-                        };
-                        if sse_tx
-                            .send(format!("data: {}\n\n", chunk).into_bytes())
-                            .is_err()
-                        {
-                            return;
+                            });
+                            if sse_tx
+                                .send(format!("data: {}\n\n", chunk).into_bytes())
+                                .is_err()
+                            {
+                                return;
+                            }
                         }
-                    }
-                    TokenEvent::Finished {
-                        finish_reason,
-                        prompt_tokens,
-                        completion_tokens,
-                    } => {
-                        let chunk = if is_chat {
-                            serde_json::json!({
+                        TokenEvent::ToolCall { index, call } => {
+                            let chunk = serde_json::json!({
                                 "id": req_id_clone,
                                 "object": "chat.completion.chunk",
                                 "created": created,
                                 "model": model_clone,
                                 "choices": [{
                                     "index": 0,
-                                    "delta": {},
-                                    "finish_reason": finish_reason
+                                    "delta": {
+                                        "tool_calls": [call.to_openai_delta_json(index)]
+                                    },
+                                    "finish_reason": null
                                 }]
-                            })
-                        } else {
-                            serde_json::json!({
-                                "id": req_id_clone,
-                                "object": "text_completion",
-                                "created": created,
-                                "model": model_clone,
-                                "choices": [{
-                                    "index": 0,
-                                    "text": "",
-                                    "finish_reason": finish_reason
-                                }]
-                            })
-                        };
-                        let _ = sse_tx.send(format!("data: {}\n\n", chunk).into_bytes());
-                        if include_usage {
-                            let usage_chunk = serde_json::json!({
-                                "id": req_id_clone,
-                                "object": if is_chat { "chat.completion.chunk" } else { "text_completion" },
-                                "created": created,
-                                "model": model_clone,
-                                "choices": [],
-                                "usage": {
-                                    "prompt_tokens": prompt_tokens,
-                                    "completion_tokens": completion_tokens,
-                                    "total_tokens": prompt_tokens + completion_tokens
+                            });
+                            if sse_tx
+                                .send(format!("data: {}\n\n", chunk).into_bytes())
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        TokenEvent::Delta(text) => {
+                            let chunk = if is_chat {
+                                serde_json::json!({
+                                    "id": req_id_clone,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_clone,
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": { "content": text },
+                                        "finish_reason": null
+                                    }]
+                                })
+                            } else {
+                                serde_json::json!({
+                                    "id": req_id_clone,
+                                    "object": "text_completion",
+                                    "created": created,
+                                    "model": model_clone,
+                                    "choices": [{
+                                        "index": 0,
+                                        "text": text,
+                                        "finish_reason": null
+                                    }]
+                                })
+                            };
+                            if sse_tx
+                                .send(format!("data: {}\n\n", chunk).into_bytes())
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        TokenEvent::Finished {
+                            finish_reason,
+                            prompt_tokens,
+                            completion_tokens,
+                        } => {
+                            let chunk = if is_chat {
+                                serde_json::json!({
+                                    "id": req_id_clone,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_clone,
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {},
+                                        "finish_reason": finish_reason
+                                    }]
+                                })
+                            } else {
+                                serde_json::json!({
+                                    "id": req_id_clone,
+                                    "object": "text_completion",
+                                    "created": created,
+                                    "model": model_clone,
+                                    "choices": [{
+                                        "index": 0,
+                                        "text": "",
+                                        "finish_reason": finish_reason
+                                    }]
+                                })
+                            };
+                            let _ = sse_tx.send(format!("data: {}\n\n", chunk).into_bytes());
+                            if include_usage {
+                                let usage_chunk = serde_json::json!({
+                                    "id": req_id_clone,
+                                    "object": if is_chat { "chat.completion.chunk" } else { "text_completion" },
+                                    "created": created,
+                                    "model": model_clone,
+                                    "choices": [],
+                                    "usage": {
+                                        "prompt_tokens": prompt_tokens,
+                                        "completion_tokens": completion_tokens,
+                                        "total_tokens": prompt_tokens + completion_tokens
+                                    }
+                                });
+                                let _ = sse_tx.send(format!("data: {}\n\n", usage_chunk).into_bytes());
+                            }
+                            let _ = sse_tx.send(b"data: [DONE]\n\n".to_vec());
+                            stream_finished_writer.store(true, Ordering::Release);
+                            break;
+                        }
+                        TokenEvent::Error(msg) => {
+                            let err = serde_json::json!({
+                                "error": { "message": msg, "type": "invalid_request_error" }
+                            });
+                            let _ = sse_tx.send(format!("data: {}\n\n", err).into_bytes());
+                            let _ = sse_tx.send(b"data: [DONE]\n\n".to_vec());
+                            stream_finished_writer.store(true, Ordering::Release);
+                            break;
+                        }
+                    },
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if sse_cancel.is_cancelled() {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        if !sse_cancel.is_cancelled() {
+                            let err = serde_json::json!({
+                                "error": {
+                                    "message": "Inference worker disconnected unexpectedly",
+                                    "type": "server_error"
                                 }
                             });
-                            let _ = sse_tx.send(format!("data: {}\n\n", usage_chunk).into_bytes());
+                            let _ = sse_tx.send(format!("data: {}\n\n", err).into_bytes());
+                            let _ = sse_tx.send(b"data: [DONE]\n\n".to_vec());
+                            stream_finished_writer.store(true, Ordering::Release);
                         }
-                        let _ = sse_tx.send(b"data: [DONE]\n\n".to_vec());
-                        break;
-                    }
-                    TokenEvent::Error(msg) => {
-                        let err = serde_json::json!({
-                            "error": { "message": msg, "type": "invalid_request_error" }
-                        });
-                        let _ = sse_tx.send(format!("data: {}\n\n", err).into_bytes());
-                        let _ = sse_tx.send(b"data: [DONE]\n\n".to_vec());
                         break;
                     }
                 }
             }
+            panic_guard.disarm();
         });
 
         let mut headers = cors_headers("text/event-stream");
         headers.push(Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap());
         headers.push(Header::from_bytes(&b"X-Accel-Buffering"[..], &b"no"[..]).unwrap());
-        let resp = Response::new(StatusCode(200), headers, ChannelReader::new(sse_rx), None, None);
+        let resp = Response::new(
+            StatusCode(200),
+            headers,
+            ChannelReader::new(sse_rx, stream_finished, req_guard),
+            None,
+            None,
+        );
         let _ = req.respond(resp);
     } else {
         let mut full_text = String::new();
@@ -1320,6 +1745,7 @@ fn handle_http_request(
         let mut finish_reason = "stop";
         let mut prompt_tokens = 0usize;
         let mut completion_tokens = 0usize;
+        let mut finished = false;
 
         while let Ok(ev) = tok_rx.recv() {
             match ev {
@@ -1334,13 +1760,22 @@ fn handle_http_request(
                     finish_reason = fr;
                     prompt_tokens = pt;
                     completion_tokens = ct;
+                    finished = true;
                     break;
                 }
                 TokenEvent::Error(msg) => {
+                    req_guard.mark_completed();
                     send_error(req, 400, msg);
                     return;
                 }
             }
+        }
+
+        if !finished {
+            req_guard.mark_completed();
+            metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+            send_error(req, 503, "Inference worker disconnected unexpectedly");
+            return;
         }
 
         let resp_json = if is_chat {
@@ -1396,6 +1831,7 @@ fn handle_http_request(
             })
         };
         send_json(req, 200, &resp_json);
+        req_guard.mark_completed();
     }
 }
 
@@ -1501,5 +1937,253 @@ mod tests {
         assert_eq!(calls[0].arguments, "{\"location\":\"Tokyo\"}");
         assert_eq!(calls[1].id, "call_1");
         assert_eq!(calls[1].arguments, "{\"location\":\"Paris\"}");
+    }
+
+    #[test]
+    fn read_bounded_body_enforces_size_limit_and_utf8() {
+        let ok = read_bounded_body(io::Cursor::new(b"{\"hello\":\"world\"}"), Some(17), 64)
+            .expect("valid body within limit");
+        assert_eq!(ok, "{\"hello\":\"world\"}");
+
+        let exact = read_bounded_body(io::Cursor::new(b"abcd"), None, 4)
+            .expect("exact max_bytes should succeed");
+        assert_eq!(exact, "abcd");
+
+        // Declared Content-Length over limit rejects immediately.
+        let err_cl = read_bounded_body(io::Cursor::new(b"short"), Some(1024), 16);
+        assert!(matches!(err_cl, Err(BodyReadError::TooLarge { max_bytes: 16 })));
+
+        // Chunked / missing Content-Length over limit rejects without reading unbounded bytes.
+        let oversized = vec![b'a'; 64];
+        let err_stream = read_bounded_body(io::Cursor::new(oversized), None, 32);
+        assert!(matches!(
+            err_stream,
+            Err(BodyReadError::TooLarge { max_bytes: 32 })
+        ));
+
+        // Invalid UTF-8 bytes are rejected cleanly.
+        let bad_utf8 = vec![0xff, 0xfe, 0xfd];
+        let err_utf8 = read_bounded_body(io::Cursor::new(bad_utf8), Some(3), 64);
+        assert!(matches!(err_utf8, Err(BodyReadError::InvalidUtf8(_))));
+    }
+
+    #[test]
+    fn validate_prompt_and_max_tokens_prevents_kv_overflow() {
+        let limits = RequestLimits::new(2048, 8, 2040);
+
+        // Zero prompt tokens rejected.
+        assert!(validate_prompt_and_max_tokens(0, Some(16), 512, limits).is_err());
+
+        // Zero max_tokens rejected.
+        assert!(validate_prompt_and_max_tokens(10, Some(0), 512, limits).is_err());
+
+        // Prompt at or above cache_cap rejected.
+        assert!(validate_prompt_and_max_tokens(2048, Some(16), 512, limits).is_err());
+        assert!(validate_prompt_and_max_tokens(4096, Some(16), 512, limits).is_err());
+
+        // Prompt + k_blk > cache_cap rejected.
+        assert!(validate_prompt_and_max_tokens(2041, Some(16), 512, limits).is_err());
+
+        // Prompt at exact kv_limit succeeds and clamps max_tokens to remaining budget.
+        let clamped_edge = validate_prompt_and_max_tokens(2040, Some(100), 512, limits)
+            .expect("exact kv_limit should be accepted");
+        assert_eq!(clamped_edge, 8);
+        assert!(2040 + clamped_edge <= limits.cache_cap);
+
+        // Requested max_tokens larger than remaining budget is clamped.
+        let clamped = validate_prompt_and_max_tokens(2000, Some(1000), 512, limits)
+            .expect("oversized max_tokens should clamp");
+        assert_eq!(clamped, 48);
+
+        // Default max_tokens is also clamped when remaining budget is smaller.
+        let clamped_default = validate_prompt_and_max_tokens(2020, None, 512, limits)
+            .expect("default max_tokens should clamp");
+        assert_eq!(clamped_default, 28);
+
+        // Smaller explicit max_prompt_len cap is respected.
+        let tight = RequestLimits::new(2048, 8, 128);
+        assert!(validate_prompt_and_max_tokens(129, Some(16), 512, tight).is_err());
+        assert_eq!(
+            validate_prompt_and_max_tokens(128, Some(64), 512, tight).unwrap(),
+            64
+        );
+    }
+
+    #[test]
+    fn validates_messages_malformed_json_and_non_finite_floats() {
+        assert!(validate_chat_messages(&[]).is_err());
+        assert!(validate_chat_messages(&[ChatMessage {
+            role: "   ".to_string(),
+            content: serde_json::json!("hi"),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }])
+        .is_err());
+
+        // Malformed JSON and bare NaN/Infinity fail deserialization cleanly.
+        assert!(serde_json::from_str::<ChatCompletionRequest>("{not valid json").is_err());
+        assert!(serde_json::from_str::<ChatCompletionRequest>(
+            r#"{"messages":[{"role":"user","content":"hi"}],"temperature":NaN}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<ChatCompletionRequest>(
+            r#"{"messages":[{"role":"user","content":"hi"}],"temperature":Infinity}"#
+        )
+        .is_err());
+
+        // Float that overflows f32 to +inf is rejected by SamplingParams::validate().
+        let parsed: ChatCompletionRequest = serde_json::from_str(
+            r#"{"messages":[{"role":"user","content":"hi"}],"temperature":1e50}"#,
+        )
+        .expect("serde parses 1e50 as f32::INFINITY");
+        let params = parsed.sampling.into_params();
+        assert!(params.temperature.is_infinite());
+        assert!(params.validate().is_err());
+    }
+
+    #[test]
+    fn raii_guards_release_metrics_and_cancel_on_normal_disconnect_and_panic() {
+        let metrics = Arc::new(ServerMetrics::new(4));
+
+        // 1. Normal completion does not cancel.
+        let cancel_ok = CancelToken::new();
+        {
+            let mut req_g = RequestCancelGuard::acquire(cancel_ok.clone(), Arc::clone(&metrics));
+            let q_g = QueuedRequestGuard::acquire(Arc::clone(&metrics));
+            assert_eq!(metrics.active_http_requests.load(Ordering::Relaxed), 1);
+            assert_eq!(metrics.queued_requests.load(Ordering::Relaxed), 1);
+            drop(q_g);
+            assert_eq!(metrics.queued_requests.load(Ordering::Relaxed), 0);
+
+            let mut slot_g = ActiveSlotGuard::acquire(cancel_ok.clone(), Arc::clone(&metrics));
+            assert_eq!(metrics.active_slots.load(Ordering::Relaxed), 1);
+            slot_g.mark_finished();
+            drop(slot_g);
+            assert_eq!(metrics.active_slots.load(Ordering::Relaxed), 0);
+
+            req_g.mark_completed();
+        }
+        assert!(!cancel_ok.is_cancelled());
+        assert_eq!(metrics.active_http_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.requests_cancelled.load(Ordering::Relaxed), 0);
+
+        // 2. Client disconnect (drop without mark_completed) cancels and decrements.
+        let cancel_dc = CancelToken::new();
+        {
+            let _req_g = RequestCancelGuard::acquire(cancel_dc.clone(), Arc::clone(&metrics));
+            assert_eq!(metrics.active_http_requests.load(Ordering::Relaxed), 1);
+        }
+        assert!(cancel_dc.is_cancelled());
+        assert_eq!(metrics.active_http_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.requests_cancelled.load(Ordering::Relaxed), 1);
+
+        // 3. Panic unwind cleans up all guards and sets cancellation.
+        let cancel_panic = CancelToken::new();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _req_g = RequestCancelGuard::acquire(cancel_panic.clone(), Arc::clone(&metrics));
+            let _q_g = QueuedRequestGuard::acquire(Arc::clone(&metrics));
+            let _slot_g = ActiveSlotGuard::acquire(cancel_panic.clone(), Arc::clone(&metrics));
+            let _helper_g = CancelOnDrop::new(cancel_panic.clone());
+            assert_eq!(metrics.active_http_requests.load(Ordering::Relaxed), 1);
+            assert_eq!(metrics.queued_requests.load(Ordering::Relaxed), 1);
+            assert_eq!(metrics.active_slots.load(Ordering::Relaxed), 1);
+            panic!("simulated handler panic");
+        }));
+        assert!(panic_res.is_err());
+        assert!(cancel_panic.is_cancelled());
+        assert_eq!(metrics.active_http_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.queued_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.active_slots.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.requests_cancelled.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn channel_reader_cancels_on_mid_stream_drop_and_completes_on_clean_eof() {
+        let metrics = Arc::new(ServerMetrics::new(4));
+
+        // Mid-stream client disconnect: ChannelReader dropped before stream_finished=true.
+        let cancel_mid = CancelToken::new();
+        let finished_mid = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        tx.send(b"data: chunk1\n\n".to_vec()).unwrap();
+        {
+            let guard = RequestCancelGuard::acquire(cancel_mid.clone(), Arc::clone(&metrics));
+            let mut reader = ChannelReader::new(rx, Arc::clone(&finished_mid), guard);
+            let mut buf = [0u8; 64];
+            let n = reader.read(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"data: chunk1\n\n");
+            // Drop reader early without EOF / stream_finished.
+        }
+        assert!(cancel_mid.is_cancelled());
+        assert_eq!(metrics.active_http_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.requests_cancelled.load(Ordering::Relaxed), 1);
+
+        // Clean SSE completion: stream_finished=true and sender closes.
+        let cancel_ok = CancelToken::new();
+        let finished_ok = Arc::new(AtomicBool::new(false));
+        let (tx2, rx2) = mpsc::channel::<Vec<u8>>();
+        tx2.send(b"data: [DONE]\n\n".to_vec()).unwrap();
+        finished_ok.store(true, Ordering::Release);
+        drop(tx2);
+        {
+            let guard = RequestCancelGuard::acquire(cancel_ok.clone(), Arc::clone(&metrics));
+            let mut reader = ChannelReader::new(rx2, Arc::clone(&finished_ok), guard);
+            let mut all = Vec::new();
+            reader.read_to_end(&mut all).unwrap();
+            assert_eq!(all, b"data: [DONE]\n\n");
+        }
+        assert!(!cancel_ok.is_cancelled());
+        assert_eq!(metrics.active_http_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.requests_cancelled.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn fill_free_slots_skips_cancelled_and_early_stopped_requests() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum MockReq {
+            Cancelled,
+            EarlyStop(u32),
+            Live(u32),
+        }
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(MockReq::Cancelled).unwrap();
+        tx.send(MockReq::EarlyStop(1)).unwrap();
+        tx.send(MockReq::Live(10)).unwrap();
+        tx.send(MockReq::Cancelled).unwrap();
+        tx.send(MockReq::Live(20)).unwrap();
+
+        let mut slots: Vec<Option<u32>> = vec![None, None];
+        let mut early_stopped = Vec::new();
+        let mut state = (&mut slots, &mut early_stopped);
+
+        let connected = fill_free_slots(
+            2,
+            &rx,
+            &mut state,
+            |(sl, _), b| sl[b].is_none(),
+            |(sl, stopped), b, req| match req {
+                MockReq::Cancelled => {}
+                MockReq::EarlyStop(id) => stopped.push((b, id)),
+                MockReq::Live(id) => sl[b] = Some(id),
+            },
+        );
+        assert!(connected);
+        assert_eq!(slots, vec![Some(10), Some(20)]);
+        assert_eq!(early_stopped, vec![(0, 1)]);
+
+        // Disconnected channel with a free slot returns false.
+        drop(tx);
+        slots[0] = None;
+        let mut state2 = (&mut slots, &mut early_stopped);
+        let connected_after_drop = fill_free_slots(
+            2,
+            &rx,
+            &mut state2,
+            |(sl, _), b| sl[b].is_none(),
+            |_, _, _| {},
+        );
+        assert!(!connected_after_drop);
     }
 }

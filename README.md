@@ -21,7 +21,7 @@ All 23 custom-fused **`sm_120a` CUDA kernels** live in [`csrc/muse_kernels.cuh`]
 - **Fused NVFP4 (`e2m1` + UE4M3) & `128×4` Swizzled Scales**: Fused `SwiGLU + NVFP4 Quant` and a 13-warp (`416`-thread) `Post-Norm + Residual + Pre-Norm + NVFP4 Quant` megakernel emit packed FP4 + `128×4` swizzled E4M3 scales directly for `cuBLASLt` Tensor Cores — eliminating 208 launches and 2× BF16 HBM round trips per 52-layer pass.
 - **8-Warp Cooperative Split-KV Gated GQA**: Decode attention splits KV positions across 8 warps/CTA (`256` threads) with `uint2` wide loads + single-cycle `exp2f` online softmax (keeping 1K-token decode flat at **15.3–15.6 ms/step**), while prefill uses zero-SMEM 1-warp GQA (**11,674 tok/s** at `pp512`), paired with fused `QKV + Gate + QK-RMSNorm + RoPE + KV Write`.
 - **DSpark Confidence-Gated Ragged Verification**: Packs variable-length high-survival draft prefixes into a static `T = 256` NVFP4 GEMM budget (**83.5%** verify efficiency) and scatters accepted tokens back into draft KV caches in `0.23 ms`.
-- **Zero-`nvcc` Host Binary**: A thin Rust launcher (~`4 MB`) embeds the LZMA2-compressed `sm_120a` PTX (`kernels/muse_sm120a.ptx.xz`, **30.8 KB**) and `dlopen`s CUDA/cuBLAS/cuBLASLt at runtime. Target (`14.59 GiB`) + Draft (`1.78 GiB`) require `>= 30 GiB` VRAM (**RTX 5090 only**).
+- **Zero-`nvcc` Host Binary**: A thin Rust launcher (~`4 MB`) embeds the LZMA2-compressed `sm_120a` PTX (`kernels/muse_sm120a.ptx.xz`, **30.8 KB**) and `dlopen`s CUDA/cuBLAS/cuBLASLt at runtime. Target (`14.59 GiB`) + Draft (`1.78 GiB`) require `>= 30 GiB` memory (**RTX 5090** or **DGX Spark GB10**).
 
 ## Live RTX 5090 Benchmarks
 
@@ -54,8 +54,8 @@ Measured on a single **NVIDIA GeForce RTX 5090 (32 GiB GDDR7, Linux x86_64, CUDA
 
 ## Requirements
 
-- **OS**: Linux `x86_64`
-- **GPU**: NVIDIA GeForce RTX 5090 (`sm_120`, 32 GiB VRAM)
+- **OS**: Linux `x86_64` (RTX 5090) or Linux `aarch64` (DGX Spark)
+- **GPU**: NVIDIA GeForce RTX 5090 (`sm_120`, 32 GiB VRAM) or NVIDIA DGX Spark GB10 (`sm_121`, 128 GB unified memory)
 - **Driver / Runtime**: NVIDIA Linux driver `>= 570.x` with CUDA `12.8+` or `13.x` runtime libraries (`libcuda.so.1`, `libcudart.so`, `libcublas.so`, `libcublasLt.so`)
 - **Build (if compiling from source)**: Rust `1.80+` (no `nvcc` or CUDA headers required unless modifying `csrc/muse_kernels.cuh`)
 - **Optional BO sweep**: [`uv`](https://docs.astral.sh/uv/) (installs `numpy` + `scipy` automatically via PEP 723 metadata)
@@ -88,6 +88,20 @@ nvcc -ptx -O3 -arch=sm_120a -x cu csrc/muse_kernels.cuh -o /tmp/sm120a.ptx
 sed 's/^\.version 9\.[0-9]/.version 8.7/' /tmp/sm120a.ptx | xz -9e -c > kernels/muse_sm120a.ptx.xz
 cargo build --release --locked
 ```
+
+### DGX Spark (GB10 / `sm_121a`)
+
+The same Rust + CUDA source builds natively on DGX Spark's `aarch64` Grace CPU (`cargo build --release`). Because the embedded PTX targets `sm_120a`, compile `sm_121a` PTX locally and pass `MUSE_PTX_PATH` (raw `.ptx` or `.ptx.xz`):
+
+```bash
+nvcc -ptx -arch=sm_121a -O3 -x cu csrc/muse_kernels.cuh -o muse_sm121a.ptx
+MUSE_PTX_PATH=./muse_sm121a.ptx ./target/release/muse-glimmer-5090 run \
+  --target ./models/Muse-Glimmer-1.5-30B-NVFP4 \
+  --draft ./models/Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  --prompt "def merge_sort(arr: list[int]) -> list[int]:" --max-new 256
+```
+
+DGX Spark's 128 GB unified memory fits up to 1M context (`--cache-cap 1048576`) in lossless BF16 KV cache.
 
 ### 4. Single-Stream Generation (`run`)
 

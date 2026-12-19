@@ -1,10 +1,65 @@
 use crate::cuda_ffi::*;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::ffi::{c_uint, c_void, CString};
 use std::io::Cursor;
 use std::ptr;
 
 const EMBEDDED_PTX_XZ: &[u8] = include_bytes!("../kernels/muse_sm120a.ptx.xz");
+
+const CUDA_ERROR_NO_BINARY_FOR_GPU: CUresult = 209;
+const CUDA_ERROR_UNSUPPORTED_PTX_VERSION: CUresult = 222;
+const MIN_REQUIRED_CUDA_DRIVER_VERSION: i32 = 12_080; // CUDA 12.8 (NVIDIA driver >= 570.x)
+
+/// Format a CUDA driver version integer (e.g. `12080`) as `"major.minor"` (e.g. `"12.8"`).
+pub(crate) fn format_cuda_driver_version(version: i32) -> String {
+    if version <= 0 {
+        return "unknown".to_string();
+    }
+    let major = version / 1000;
+    let minor = (version % 1000) / 10;
+    format!("{}.{}", major, minor)
+}
+
+/// Build an actionable diagnostic when loading the embedded `sm_120a` PTX module fails.
+pub(crate) fn format_ptx_load_error(err: CUresult, detected_driver_ver: Option<i32>) -> String {
+    let detected = detected_driver_ver
+        .map(format_cuda_driver_version)
+        .unwrap_or_else(|| "unknown".to_string());
+
+    match err {
+        CUDA_ERROR_UNSUPPORTED_PTX_VERSION => format!(
+            "Failed to load embedded sm_120a PTX (CUDA_ERROR_UNSUPPORTED_PTX_VERSION, code {}): \
+             detected CUDA driver version {}, but Blackwell / RTX 5090 sm_120a kernels require \
+             CUDA >= 12.8 (NVIDIA driver >= 570.x). Please upgrade the NVIDIA driver.",
+            err, detected
+        ),
+        CUDA_ERROR_NO_BINARY_FOR_GPU => format!(
+            "Failed to load embedded sm_120a PTX (CUDA_ERROR_NO_BINARY_FOR_GPU, code {}): \
+             detected CUDA driver version {}; no compatible kernel binary for the active GPU. \
+             Requires an NVIDIA RTX 5090 (sm_120) with CUDA >= 12.8 (NVIDIA driver >= 570.x).",
+            err, detected
+        ),
+        _ => {
+            let needs_upgrade = detected_driver_ver
+                .map(|v| v > 0 && v < MIN_REQUIRED_CUDA_DRIVER_VERSION)
+                .unwrap_or(false);
+            if needs_upgrade {
+                format!(
+                    "CUDA Driver error in cuModuleLoadDataEx(muse_sm120a.ptx): code {} \
+                     (detected CUDA driver version {}; RTX 5090 sm_120a requires CUDA >= 12.8, \
+                     NVIDIA driver >= 570.x)",
+                    err, detected
+                )
+            } else {
+                format!(
+                    "CUDA Driver error in cuModuleLoadDataEx(muse_sm120a.ptx): code {} \
+                     (detected CUDA driver version {})",
+                    err, detected
+                )
+            }
+        }
+    }
+}
 
 pub struct PtxKernels {
     module: CUmodule,
@@ -32,6 +87,8 @@ pub struct PtxKernels {
     pub muse_target_causal_gqa_gated_ragged_bf16: CUfunction,
     pub dflash2_qk_norm_rope_ragged_write_bf16: CUfunction,
 }
+
+unsafe impl Send for PtxKernels {}
 
 fn load_fn(module: CUmodule, name: &str) -> Result<CUfunction> {
     let cname = CString::new(name)?;
@@ -70,27 +127,73 @@ unsafe fn launch(
     )
 }
 
+/// Build an actionable diagnostic when running on DGX Spark GB10 (`sm_121`) without `MUSE_PTX_PATH`.
+pub(crate) fn format_sm121_ptx_error() -> String {
+    "Detected NVIDIA DGX Spark GB10 (sm_121), but the embedded PTX targets sm_120a \
+     and MUSE_PTX_PATH is not set.\n\
+     Compile sm_121a PTX locally and pass MUSE_PTX_PATH:\n\
+       nvcc -ptx -arch=sm_121a -O3 -x cu csrc/muse_kernels.cuh -o muse_sm121a.ptx\n\
+       MUSE_PTX_PATH=./muse_sm121a.ptx ./target/release/muse-glimmer-5090 ..."
+        .to_string()
+}
+
+/// Resolve PTX source bytes for compute capability `(major, minor)`.
+/// When `ptx_path_override` is `Some(path)`, reads raw PTX (or decompresses `.xz`).
+/// Otherwise embeds `sm_120a` PTX, or returns an actionable error on `sm_121`.
+pub(crate) fn resolve_ptx_bytes(
+    major: i32,
+    minor: i32,
+    ptx_path_override: Option<&str>,
+) -> Result<Vec<u8>> {
+    if let Some(path) = ptx_path_override.filter(|p| !p.is_empty()) {
+        let raw = std::fs::read(path)
+            .with_context(|| format!("Failed to read MUSE_PTX_PATH '{}'", path))?;
+        if path.ends_with(".xz") {
+            let mut reader = Cursor::new(&raw);
+            let mut ptx_bytes = Vec::with_capacity(330_000);
+            lzma_rs::xz_decompress(&mut reader, &mut ptx_bytes)
+                .with_context(|| format!("Failed to decompress xz PTX '{}'", path))?;
+            return Ok(ptx_bytes);
+        }
+        return Ok(raw);
+    }
+
+    if (major, minor) == (12, 1) {
+        bail!("{}", format_sm121_ptx_error());
+    }
+
+    let mut reader = Cursor::new(EMBEDDED_PTX_XZ);
+    let mut ptx_bytes = Vec::with_capacity(330_000);
+    lzma_rs::xz_decompress(&mut reader, &mut ptx_bytes)
+        .context("Failed to decompress embedded sm_120a PTX (xz)")?;
+    Ok(ptx_bytes)
+}
+
 impl PtxKernels {
+    #[allow(dead_code)]
     pub fn load() -> Result<Self> {
-        let mut reader = Cursor::new(EMBEDDED_PTX_XZ);
-        let mut ptx_bytes = Vec::with_capacity(330_000);
-        lzma_rs::xz_decompress(&mut reader, &mut ptx_bytes)
-            .context("Failed to decompress embedded sm_120a PTX (xz)")?;
+        Self::load_for_sm(12, 0)
+    }
+
+    pub fn load_for_sm(major: i32, minor: i32) -> Result<Self> {
+        let ptx_path = std::env::var("MUSE_PTX_PATH").ok();
+        let ptx_bytes = resolve_ptx_bytes(major, minor, ptx_path.as_deref())?;
         let ptx_cstr = CString::new(ptx_bytes)
-            .context("Embedded PTX contains an unexpected interior NUL byte")?;
+            .context("PTX image contains an unexpected interior NUL byte")?;
         let mut module: CUmodule = ptr::null_mut();
-        cu_check(
-            unsafe {
-                cuModuleLoadDataEx(
-                    &mut module,
-                    ptx_cstr.as_ptr() as *const c_void,
-                    0,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                )
-            },
-            "cuModuleLoadDataEx(muse_sm120a.ptx)",
-        )?;
+        let rc = unsafe {
+            cuModuleLoadDataEx(
+                &mut module,
+                ptx_cstr.as_ptr() as *const c_void,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if rc != CUDA_SUCCESS {
+            let detected = crate::cuda_ffi::driver_version().ok();
+            bail!("{}", format_ptx_load_error(rc, detected));
+        }
 
         Ok(Self {
             dflash2_rmsnorm_bf16: load_fn(module, "dflash2_rmsnorm_bf16")?,
@@ -1007,5 +1110,83 @@ impl Drop for PtxKernels {
             }
             self.module = ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_cuda_driver_versions() {
+        assert_eq!(format_cuda_driver_version(12_080), "12.8");
+        assert_eq!(format_cuda_driver_version(12_040), "12.4");
+        assert_eq!(format_cuda_driver_version(13_000), "13.0");
+        assert_eq!(format_cuda_driver_version(13_050), "13.5");
+        assert_eq!(format_cuda_driver_version(0), "unknown");
+        assert_eq!(format_cuda_driver_version(-1), "unknown");
+    }
+
+    #[test]
+    fn formats_unsupported_ptx_version_error() {
+        let msg = format_ptx_load_error(CUDA_ERROR_UNSUPPORTED_PTX_VERSION, Some(12_040));
+        assert!(msg.contains("CUDA_ERROR_UNSUPPORTED_PTX_VERSION"));
+        assert!(msg.contains("222"));
+        assert!(msg.contains("12.4"));
+        assert!(msg.contains("12.8"));
+        assert!(msg.contains("570.x"));
+    }
+
+    #[test]
+    fn formats_no_binary_for_gpu_error() {
+        let msg = format_ptx_load_error(CUDA_ERROR_NO_BINARY_FOR_GPU, Some(12_080));
+        assert!(msg.contains("CUDA_ERROR_NO_BINARY_FOR_GPU"));
+        assert!(msg.contains("209"));
+        assert!(msg.contains("12.8"));
+        assert!(msg.contains("570.x"));
+    }
+
+    #[test]
+    fn formats_generic_error_with_outdated_or_unknown_driver() {
+        let old_msg = format_ptx_load_error(300, Some(12_020));
+        assert!(old_msg.contains("300"));
+        assert!(old_msg.contains("12.2"));
+        assert!(old_msg.contains("12.8"));
+        assert!(old_msg.contains("570.x"));
+
+        let ok_msg = format_ptx_load_error(300, Some(12_080));
+        assert!(ok_msg.contains("300"));
+        assert!(ok_msg.contains("12.8"));
+        assert!(!ok_msg.contains("570.x"));
+
+        let unk_msg = format_ptx_load_error(300, None);
+        assert!(unk_msg.contains("300"));
+        assert!(unk_msg.contains("unknown"));
+    }
+
+    #[test]
+    fn sm121_without_ptx_path_returns_actionable_error() {
+        let err = resolve_ptx_bytes(12, 1, None).unwrap_err().to_string();
+        assert!(err.contains("sm_120a"));
+        assert!(err.contains("sm_121a"));
+        assert!(err.contains("nvcc -ptx -arch=sm_121a -O3 -x cu csrc/muse_kernels.cuh -o muse_sm121a.ptx"));
+        assert!(err.contains("MUSE_PTX_PATH=./muse_sm121a.ptx"));
+
+        // Empty override behaves the same as unset
+        let err_empty = resolve_ptx_bytes(12, 1, Some("")).unwrap_err().to_string();
+        assert!(err_empty.contains("MUSE_PTX_PATH=./muse_sm121a.ptx"));
+    }
+
+    #[test]
+    fn ptx_path_override_reads_raw_ptx() {
+        let tmp = std::env::temp_dir().join(format!(
+            "muse_test_sm121a_{}.ptx",
+            std::process::id()
+        ));
+        let sample = b".version 8.7\n.target sm_121a\n";
+        std::fs::write(&tmp, sample).unwrap();
+        let loaded = resolve_ptx_bytes(12, 1, tmp.to_str()).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(loaded, sample);
     }
 }

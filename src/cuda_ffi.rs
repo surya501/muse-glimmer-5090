@@ -5,7 +5,7 @@ use libloading::Library;
 use std::env;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub type CUresult = c_int;
 pub type CUdevice = c_int;
@@ -36,6 +36,9 @@ pub const CUDA_MEMCPY_HOST_TO_DEVICE: c_int = 1;
 pub const CUDA_MEMCPY_DEVICE_TO_HOST: c_int = 2;
 pub const CUDA_MEMCPY_DEVICE_TO_DEVICE: c_int = 3;
 pub const CUDA_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
+pub const CUDA_HOST_ALLOC_DEFAULT: c_uint = 0;
+pub const CUDA_STREAM_NON_BLOCKING: c_uint = 1;
+pub const CUDA_EVENT_DISABLE_TIMING: c_uint = 2;
 
 pub const CUBLAS_STATUS_SUCCESS: cublasStatus_t = 0;
 pub const CUBLAS_OP_N: c_int = 0;
@@ -79,6 +82,7 @@ struct CudaLibs {
     _cublas_lt: &'static Library,
 
     cuInit: unsafe extern "C" fn(c_uint) -> CUresult,
+    cuDriverGetVersion: unsafe extern "C" fn(*mut c_int) -> CUresult,
     cuDeviceGet: unsafe extern "C" fn(*mut CUdevice, c_int) -> CUresult,
     cuDeviceGetAttribute: unsafe extern "C" fn(*mut c_int, c_int, CUdevice) -> CUresult,
     cuDeviceTotalMem: unsafe extern "C" fn(*mut usize, CUdevice) -> CUresult,
@@ -109,6 +113,8 @@ struct CudaLibs {
     cudaGetErrorString: unsafe extern "C" fn(cudaError_t) -> *const c_char,
     cudaMalloc: unsafe extern "C" fn(*mut *mut c_void, usize) -> cudaError_t,
     cudaFree: unsafe extern "C" fn(*mut c_void) -> cudaError_t,
+    cudaHostAlloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> cudaError_t,
+    cudaFreeHost: unsafe extern "C" fn(*mut c_void) -> cudaError_t,
     cudaMemset: unsafe extern "C" fn(*mut c_void, c_int, usize) -> cudaError_t,
     cudaMemcpy: unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> cudaError_t,
     cudaMemcpyAsync:
@@ -124,6 +130,7 @@ struct CudaLibs {
         cudaStream_t,
     ) -> cudaError_t,
     cudaStreamCreate: unsafe extern "C" fn(*mut cudaStream_t) -> cudaError_t,
+    cudaStreamCreateWithFlags: unsafe extern "C" fn(*mut cudaStream_t, c_uint) -> cudaError_t,
     cudaStreamDestroy: unsafe extern "C" fn(cudaStream_t) -> cudaError_t,
     cudaStreamSynchronize: unsafe extern "C" fn(cudaStream_t) -> cudaError_t,
     cudaStreamBeginCapture: unsafe extern "C" fn(cudaStream_t, c_int) -> cudaError_t,
@@ -134,8 +141,10 @@ struct CudaLibs {
     cudaGraphExecDestroy: unsafe extern "C" fn(cudaGraphExec_t) -> cudaError_t,
     cudaGraphDestroy: unsafe extern "C" fn(cudaGraph_t) -> cudaError_t,
     cudaEventCreate: unsafe extern "C" fn(*mut cudaEvent_t) -> cudaError_t,
+    cudaEventCreateWithFlags: unsafe extern "C" fn(*mut cudaEvent_t, c_uint) -> cudaError_t,
     cudaEventDestroy: unsafe extern "C" fn(cudaEvent_t) -> cudaError_t,
     cudaEventRecord: unsafe extern "C" fn(cudaEvent_t, cudaStream_t) -> cudaError_t,
+    cudaEventQuery: unsafe extern "C" fn(cudaEvent_t) -> cudaError_t,
     cudaEventSynchronize: unsafe extern "C" fn(cudaEvent_t) -> cudaError_t,
     cudaEventElapsedTime: unsafe extern "C" fn(*mut f32, cudaEvent_t, cudaEvent_t) -> cudaError_t,
 
@@ -227,6 +236,7 @@ fn open_first(label: &str, names: &[&str]) -> Result<&'static Library> {
         format!("{}/lib64", cuda_root),
         "/usr/local/cuda/lib64".to_string(),
         "/usr/lib/x86_64-linux-gnu".to_string(),
+        "/usr/lib/aarch64-linux-gnu".to_string(),
         "/usr/lib64".to_string(),
     ];
     for dir in &search_dirs {
@@ -299,6 +309,7 @@ pub fn init_cuda_libs() -> Result<()> {
             _cublas_lt: cublas_lt,
 
             cuInit: load_sym(cuda, b"cuInit\0")?,
+            cuDriverGetVersion: load_sym(cuda, b"cuDriverGetVersion\0")?,
             cuDeviceGet: load_sym(cuda, b"cuDeviceGet\0")?,
             cuDeviceGetAttribute: load_sym(cuda, b"cuDeviceGetAttribute\0")?,
             cuDeviceTotalMem: load_sym(cuda, b"cuDeviceTotalMem_v2\0")
@@ -312,11 +323,14 @@ pub fn init_cuda_libs() -> Result<()> {
             cudaGetErrorString: load_sym(cudart, b"cudaGetErrorString\0")?,
             cudaMalloc: load_sym(cudart, b"cudaMalloc\0")?,
             cudaFree: load_sym(cudart, b"cudaFree\0")?,
+            cudaHostAlloc: load_sym(cudart, b"cudaHostAlloc\0")?,
+            cudaFreeHost: load_sym(cudart, b"cudaFreeHost\0")?,
             cudaMemset: load_sym(cudart, b"cudaMemset\0")?,
             cudaMemcpy: load_sym(cudart, b"cudaMemcpy\0")?,
             cudaMemcpyAsync: load_sym(cudart, b"cudaMemcpyAsync\0")?,
             cudaMemcpy2DAsync: load_sym(cudart, b"cudaMemcpy2DAsync\0")?,
             cudaStreamCreate: load_sym(cudart, b"cudaStreamCreate\0")?,
+            cudaStreamCreateWithFlags: load_sym(cudart, b"cudaStreamCreateWithFlags\0")?,
             cudaStreamDestroy: load_sym(cudart, b"cudaStreamDestroy\0")?,
             cudaStreamSynchronize: load_sym(cudart, b"cudaStreamSynchronize\0")?,
             cudaStreamBeginCapture: load_sym(cudart, b"cudaStreamBeginCapture\0")?,
@@ -326,8 +340,10 @@ pub fn init_cuda_libs() -> Result<()> {
             cudaGraphExecDestroy: load_sym(cudart, b"cudaGraphExecDestroy\0")?,
             cudaGraphDestroy: load_sym(cudart, b"cudaGraphDestroy\0")?,
             cudaEventCreate: load_sym(cudart, b"cudaEventCreate\0")?,
+            cudaEventCreateWithFlags: load_sym(cudart, b"cudaEventCreateWithFlags\0")?,
             cudaEventDestroy: load_sym(cudart, b"cudaEventDestroy\0")?,
             cudaEventRecord: load_sym(cudart, b"cudaEventRecord\0")?,
+            cudaEventQuery: load_sym(cudart, b"cudaEventQuery\0")?,
             cudaEventSynchronize: load_sym(cudart, b"cudaEventSynchronize\0")?,
             cudaEventElapsedTime: load_sym(cudart, b"cudaEventElapsedTime\0")?,
 
@@ -378,6 +394,7 @@ fn libs() -> &'static CudaLibs {
 
 // Thin wrappers preserving the exact CUDA C API signatures
 pub unsafe fn cuInit(flags: c_uint) -> CUresult { (libs().cuInit)(flags) }
+pub unsafe fn cuDriverGetVersion(driverVersion: *mut c_int) -> CUresult { (libs().cuDriverGetVersion)(driverVersion) }
 pub unsafe fn cuDeviceGet(device: *mut CUdevice, ordinal: c_int) -> CUresult { (libs().cuDeviceGet)(device, ordinal) }
 pub unsafe fn cuDeviceGetAttribute(pi: *mut c_int, attrib: c_int, dev: CUdevice) -> CUresult { (libs().cuDeviceGetAttribute)(pi, attrib, dev) }
 pub unsafe fn cuDeviceTotalMem(bytes: *mut usize, dev: CUdevice) -> CUresult { (libs().cuDeviceTotalMem)(bytes, dev) }
@@ -399,6 +416,8 @@ pub unsafe fn cudaSetDevice(device: c_int) -> cudaError_t { (libs().cudaSetDevic
 pub unsafe fn cudaGetErrorString(error: cudaError_t) -> *const c_char { (libs().cudaGetErrorString)(error) }
 pub unsafe fn cudaMalloc(devPtr: *mut *mut c_void, size: usize) -> cudaError_t { (libs().cudaMalloc)(devPtr, size) }
 pub unsafe fn cudaFree(devPtr: *mut c_void) -> cudaError_t { (libs().cudaFree)(devPtr) }
+pub unsafe fn cudaHostAlloc(pHost: *mut *mut c_void, size: usize, flags: c_uint) -> cudaError_t { (libs().cudaHostAlloc)(pHost, size, flags) }
+pub unsafe fn cudaFreeHost(ptr: *mut c_void) -> cudaError_t { (libs().cudaFreeHost)(ptr) }
 pub unsafe fn cudaMemset(devPtr: *mut c_void, value: c_int, count: usize) -> cudaError_t { (libs().cudaMemset)(devPtr, value, count) }
 pub unsafe fn cudaMemcpy(dst: *mut c_void, src: *const c_void, count: usize, kind: c_int) -> cudaError_t { (libs().cudaMemcpy)(dst, src, count, kind) }
 pub unsafe fn cudaMemcpyAsync(dst: *mut c_void, src: *const c_void, count: usize, kind: c_int, stream: cudaStream_t) -> cudaError_t { (libs().cudaMemcpyAsync)(dst, src, count, kind, stream) }
@@ -407,6 +426,7 @@ pub unsafe fn cudaMemcpy2DAsync(dst: *mut c_void, dpitch: usize, src: *const c_v
     (libs().cudaMemcpy2DAsync)(dst, dpitch, src, spitch, width, height, kind, stream)
 }
 pub unsafe fn cudaStreamCreate(pStream: *mut cudaStream_t) -> cudaError_t { (libs().cudaStreamCreate)(pStream) }
+pub unsafe fn cudaStreamCreateWithFlags(pStream: *mut cudaStream_t, flags: c_uint) -> cudaError_t { (libs().cudaStreamCreateWithFlags)(pStream, flags) }
 pub unsafe fn cudaStreamDestroy(stream: cudaStream_t) -> cudaError_t { (libs().cudaStreamDestroy)(stream) }
 pub unsafe fn cudaStreamSynchronize(stream: cudaStream_t) -> cudaError_t { (libs().cudaStreamSynchronize)(stream) }
 pub unsafe fn cudaStreamBeginCapture(stream: cudaStream_t, mode: c_int) -> cudaError_t { (libs().cudaStreamBeginCapture)(stream, mode) }
@@ -416,8 +436,10 @@ pub unsafe fn cudaGraphLaunch(graphExec: cudaGraphExec_t, stream: cudaStream_t) 
 pub unsafe fn cudaGraphExecDestroy(graphExec: cudaGraphExec_t) -> cudaError_t { (libs().cudaGraphExecDestroy)(graphExec) }
 pub unsafe fn cudaGraphDestroy(graph: cudaGraph_t) -> cudaError_t { (libs().cudaGraphDestroy)(graph) }
 pub unsafe fn cudaEventCreate(event: *mut cudaEvent_t) -> cudaError_t { (libs().cudaEventCreate)(event) }
+pub unsafe fn cudaEventCreateWithFlags(event: *mut cudaEvent_t, flags: c_uint) -> cudaError_t { (libs().cudaEventCreateWithFlags)(event, flags) }
 pub unsafe fn cudaEventDestroy(event: cudaEvent_t) -> cudaError_t { (libs().cudaEventDestroy)(event) }
 pub unsafe fn cudaEventRecord(event: cudaEvent_t, stream: cudaStream_t) -> cudaError_t { (libs().cudaEventRecord)(event, stream) }
+pub unsafe fn cudaEventQuery(event: cudaEvent_t) -> cudaError_t { (libs().cudaEventQuery)(event) }
 pub unsafe fn cudaEventSynchronize(event: cudaEvent_t) -> cudaError_t { (libs().cudaEventSynchronize)(event) }
 pub unsafe fn cudaEventElapsedTime(ms: *mut f32, start: cudaEvent_t, end: cudaEvent_t) -> cudaError_t { (libs().cudaEventElapsedTime)(ms, start, end) }
 
@@ -495,11 +517,195 @@ pub fn cublas_check(st: cublasStatus_t, ctx: &str) -> Result<()> {
     Ok(())
 }
 
-/// Owned device memory allocation with RAII Drop.
-pub struct DeviceBuf {
+struct DeviceSlab {
     ptr: *mut c_void,
     bytes: usize,
 }
+
+unsafe impl Send for DeviceSlab {}
+unsafe impl Sync for DeviceSlab {}
+
+impl Drop for DeviceSlab {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = cudaFree(self.ptr);
+            }
+            self.ptr = ptr::null_mut();
+        }
+    }
+}
+
+/// Single-slab GPU memory arena for 256-byte-aligned sub-allocations.
+pub struct DeviceArena {
+    slab: Arc<DeviceSlab>,
+    cursor: usize,
+}
+
+impl DeviceArena {
+    pub const ALIGN: usize = 256;
+
+    #[inline]
+    pub fn align_up(bytes: usize) -> usize {
+        bytes
+            .checked_add(Self::ALIGN - 1)
+            .expect("DeviceArena offset overflow")
+            & !(Self::ALIGN - 1)
+    }
+
+    pub fn new(total_bytes: usize) -> Result<Self> {
+        let mut ptr: *mut c_void = ptr::null_mut();
+        if total_bytes > 0 {
+            cuda_check(unsafe { cudaMalloc(&mut ptr, total_bytes) }, "cudaMalloc(arena)")?;
+        }
+        Ok(Self {
+            slab: Arc::new(DeviceSlab {
+                ptr,
+                bytes: total_bytes,
+            }),
+            cursor: 0,
+        })
+    }
+
+    #[inline]
+    pub fn base_ptr(&self) -> *mut u8 {
+        self.slab.ptr as *mut u8
+    }
+
+    pub fn buf_at(&self, offset: usize, bytes: usize) -> Result<DeviceBuf> {
+        let end = offset
+            .checked_add(bytes)
+            .ok_or_else(|| anyhow!("DeviceArena buf_at overflow"))?;
+        if end > self.slab.bytes {
+            bail!(
+                "DeviceArena buf_at out of bounds: offset {} + {} > {}",
+                offset,
+                bytes,
+                self.slab.bytes
+            );
+        }
+        let ptr = if bytes == 0 {
+            ptr::null_mut()
+        } else {
+            unsafe { (self.slab.ptr as *mut u8).add(offset) as *mut c_void }
+        };
+        Ok(DeviceBuf {
+            ptr,
+            bytes,
+            slab: Some(Arc::clone(&self.slab)),
+        })
+    }
+
+    pub fn suballoc(&mut self, bytes: usize) -> Result<DeviceBuf> {
+        let aligned_cursor = Self::align_up(self.cursor);
+        let end = aligned_cursor
+            .checked_add(bytes)
+            .ok_or_else(|| anyhow!("DeviceArena suballoc overflow"))?;
+        if end > self.slab.bytes {
+            bail!(
+                "DeviceArena exhausted: need {} bytes at offset {}, capacity {}",
+                bytes,
+                aligned_cursor,
+                self.slab.bytes
+            );
+        }
+        let ptr = if bytes == 0 {
+            ptr::null_mut()
+        } else {
+            unsafe { (self.slab.ptr as *mut u8).add(aligned_cursor) as *mut c_void }
+        };
+        self.cursor = end;
+        Ok(DeviceBuf {
+            ptr,
+            bytes,
+            slab: Some(Arc::clone(&self.slab)),
+        })
+    }
+}
+
+/// Exclusively owned page-locked (pinned) host memory buffer for full-speed async PCIe DMA.
+/// Strictly `!Copy`, `!Clone`, and `!Sync`: ownership moves by value between threads,
+/// and `Drop` releases the allocation via `cudaFreeHost`.
+pub struct PinnedHostBuf {
+    ptr: *mut u8,
+    bytes: usize,
+}
+
+unsafe impl Send for PinnedHostBuf {}
+
+impl PinnedHostBuf {
+    pub fn alloc(bytes: usize) -> Result<Self> {
+        let mut ptr: *mut c_void = ptr::null_mut();
+        if bytes > 0 {
+            cuda_check(
+                unsafe { cudaHostAlloc(&mut ptr, bytes, CUDA_HOST_ALLOC_DEFAULT) },
+                "cudaHostAlloc",
+            )?;
+        }
+        Ok(Self {
+            ptr: ptr as *mut u8,
+            bytes,
+        })
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr as *const u8
+    }
+
+    #[inline]
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        if self.bytes == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.bytes) }
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        if self.bytes == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.bytes) }
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.bytes
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.bytes == 0
+    }
+}
+
+impl Drop for PinnedHostBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = cudaFreeHost(self.ptr as *mut c_void);
+            }
+            self.ptr = ptr::null_mut();
+        }
+    }
+}
+
+/// Owned device memory allocation (standalone or arena-backed) with RAII Drop.
+pub struct DeviceBuf {
+    ptr: *mut c_void,
+    bytes: usize,
+    slab: Option<Arc<DeviceSlab>>,
+}
+
+unsafe impl Send for DeviceBuf {}
 
 impl DeviceBuf {
     pub fn alloc(bytes: usize) -> Result<Self> {
@@ -507,7 +713,11 @@ impl DeviceBuf {
         if bytes > 0 {
             cuda_check(unsafe { cudaMalloc(&mut ptr, bytes) }, "cudaMalloc")?;
         }
-        Ok(Self { ptr, bytes })
+        Ok(Self {
+            ptr,
+            bytes,
+            slab: None,
+        })
     }
 
     pub fn alloc_zeroed(bytes: usize) -> Result<Self> {
@@ -559,13 +769,36 @@ impl DeviceBuf {
 
 impl Drop for DeviceBuf {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
+        if self.slab.is_none() && !self.ptr.is_null() {
             unsafe {
                 let _ = cudaFree(self.ptr);
             }
             self.ptr = ptr::null_mut();
         }
     }
+}
+
+/// Eagerly initialize the primary CUDA context on the calling thread before
+/// spawning any worker threads.
+pub fn init_primary_context(device: i32) -> Result<()> {
+    init_cuda_libs()?;
+    cuda_check(unsafe { cudaSetDevice(device as c_int) }, "cudaSetDevice")?;
+    cuda_check(
+        unsafe { cudaFree(ptr::null_mut()) },
+        "cudaFree(null)",
+    )?;
+    Ok(())
+}
+
+/// Query the installed NVIDIA CUDA driver version (e.g. `12080` for CUDA 12.8).
+pub fn driver_version() -> Result<i32> {
+    init_cuda_libs()?;
+    let mut version: c_int = 0;
+    cu_check(
+        unsafe { cuDriverGetVersion(&mut version) },
+        "cuDriverGetVersion",
+    )?;
+    Ok(version as i32)
 }
 
 pub fn check_rtx_5090_hardware() -> Result<(i32, i32, usize)> {
@@ -593,9 +826,9 @@ pub fn check_rtx_5090_hardware() -> Result<(i32, i32, usize)> {
     )?;
 
     const MIN_VRAM: usize = 30usize << 30;
-    if major != 12 || minor != 0 || total_mem < MIN_VRAM {
+    if major != 12 || (minor != 0 && minor != 1) || total_mem < MIN_VRAM {
         bail!(
-            "Hardware guard: requires NVIDIA RTX 5090 (sm_120 with >= 30 GiB VRAM), got sm_{}{} with {:.1} GiB",
+            "Hardware guard: requires NVIDIA RTX 5090 (sm_120) or DGX Spark GB10 (sm_121) with >= 30 GiB memory, got sm_{}{} with {:.1} GiB",
             major,
             minor,
             total_mem as f64 / (1u64 << 30) as f64

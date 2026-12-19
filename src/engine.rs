@@ -27,6 +27,128 @@ fn align16(x: usize) -> usize {
     ((x + 15) / 16) * 16
 }
 
+/// Remaining writable KV-cache token slots starting at `pos`, capped to `k_blk`.
+/// Returns `0` when `pos < 0` or `pos >= cache_cap`.
+#[inline]
+pub(crate) fn kv_remaining_budget(pos: i32, k_blk: usize, cache_cap: usize) -> usize {
+    if pos < 0 {
+        return 0;
+    }
+    let pos_u = pos as usize;
+    if pos_u >= cache_cap {
+        return 0;
+    }
+    (cache_cap - pos_u).min(k_blk)
+}
+
+/// Returns `true` when a slot at `pos` cannot safely execute another speculative decode round
+/// without risking out-of-bounds GPU KV-cache writes.
+/// - In DSpark mode (`use_dspark == true`), a slot finishes once `pos >= cache_cap - 1`.
+/// - In Fixed-K mode (`use_dspark == false`), every verify launch writes `k_blk` positions
+///   `[pos .. pos + k_blk)`, so a slot finishes once `pos + k_blk > cache_cap` or `pos >= cache_cap - 1`.
+#[inline]
+pub(crate) fn is_slot_kv_exhausted(
+    pos: i32,
+    k_blk: usize,
+    cache_cap: usize,
+    use_dspark: bool,
+) -> bool {
+    if pos < 0 {
+        return true;
+    }
+    let pos_u = pos as usize;
+    if pos_u >= cache_cap.saturating_sub(1) {
+        return true;
+    }
+    if !use_dspark {
+        match pos_u.checked_add(k_blk) {
+            Some(end) => end > cache_cap,
+            None => true,
+        }
+    } else {
+        false
+    }
+}
+
+/// Validate that a prefill prompt fits strictly within `[0 .. cache_cap)` and allocated `max_m`.
+pub(crate) fn validate_prefill_bounds(
+    slot: usize,
+    batch_size: usize,
+    prompt_len: usize,
+    max_m: usize,
+    cache_cap: usize,
+) -> Result<()> {
+    if slot >= batch_size {
+        bail!(
+            "KV bounds error (prefill): slot {} >= batch_size {}",
+            slot,
+            batch_size
+        );
+    }
+    if prompt_len == 0 {
+        bail!("Prompt {} is empty", slot);
+    }
+    if prompt_len >= cache_cap {
+        bail!(
+            "Prompt {} length ({}) must be strictly less than cache_cap ({})",
+            slot,
+            prompt_len,
+            cache_cap
+        );
+    }
+    if prompt_len > max_m {
+        bail!(
+            "Prompt {} length ({}) exceeds allocated max_m ({})",
+            slot,
+            prompt_len,
+            max_m
+        );
+    }
+    Ok(())
+}
+
+/// Validate that a GPU KV-cache write of `len` tokens starting at `start_pos` for `slot`
+/// stays strictly within `[0 .. cache_cap)`.
+pub(crate) fn validate_kv_write_range(
+    slot: usize,
+    batch_size: usize,
+    start_pos: i32,
+    len: usize,
+    cache_cap: usize,
+    ctx: &str,
+) -> Result<()> {
+    if slot >= batch_size {
+        bail!(
+            "KV bounds error ({}): slot {} >= batch_size {}",
+            ctx,
+            slot,
+            batch_size
+        );
+    }
+    if start_pos < 0 {
+        bail!(
+            "KV bounds error ({}): slot {} has negative start_pos {}",
+            ctx,
+            slot,
+            start_pos
+        );
+    }
+    let end = (start_pos as usize)
+        .checked_add(len)
+        .ok_or_else(|| anyhow::anyhow!("KV bounds error ({}): slot {} position overflow", ctx, slot))?;
+    if end > cache_cap {
+        bail!(
+            "KV bounds error ({}): slot {} write [{}..{}) exceeds cache_cap {}",
+            ctx,
+            slot,
+            start_pos,
+            end,
+            cache_cap
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub target_dir: PathBuf,
@@ -224,6 +346,21 @@ impl EngineInner {
         if n_commit == 0 {
             return Ok(());
         }
+        validate_kv_write_range(
+            b,
+            self.b,
+            start_pos,
+            n_commit,
+            self.cache_cap,
+            "append_draft_ctx_req",
+        )?;
+        if n_commit > self.max_m {
+            bail!(
+                "KV bounds error (append_draft_ctx_req): n_commit ({}) exceeds max_m ({})",
+                n_commit,
+                self.max_m
+            );
+        }
         let cap_src = self
             .buf_capture
             .byte_ptr(capture_row_off * NUM_CAPTURE * D_MODEL * 2);
@@ -307,9 +444,18 @@ impl Engine<Init> {
                 cfg.cache_cap
             );
         }
+        if cfg.k_blk >= cfg.cache_cap {
+            bail!(
+                "Invalid configuration: k_blk ({}) must be < cache_cap ({})",
+                cfg.k_blk,
+                cfg.cache_cap
+            );
+        }
 
-        // 2. Validate RTX 5090 hardware (sm_120 + >= 30 GiB VRAM)
-        let _ = check_rtx_5090_hardware()?;
+        // 2. Validate Blackwell hardware (RTX 5090 sm_120 or DGX Spark GB10 sm_121, >= 30 GiB)
+        // and eagerly initialize the CUDA primary context on device 0 before spawning any worker.
+        let (major, minor, _total_mem) = check_rtx_5090_hardware()?;
+        crate::cuda_ffi::init_primary_context(0)?;
 
         let use_dspark = cfg.dspark_budget > 0;
         let b = cfg.batch_size;
@@ -322,27 +468,56 @@ impl Engine<Init> {
         };
         let cache_cap = cfg.cache_cap;
 
-        // 3. Load embedded sm_120a PTX & weights
+        // 3. Load PTX (background thread) concurrently with weights
         let t0 = Instant::now();
-        let kernels = PtxKernels::load()?;
-        let weights = ModelWeights::load(&cfg.target_dir, &cfg.draft_dir)?;
+        let ptx_handle = std::thread::spawn(move || -> Result<(PtxKernels, f64)> {
+            let tp = Instant::now();
+            cuda_check(unsafe { cudaSetDevice(0) }, "cudaSetDevice(0) [ptx thread]")?;
+            let k = PtxKernels::load_for_sm(major, minor)?;
+            Ok((k, tp.elapsed().as_secs_f64() * 1e3))
+        });
+        let (weights, wt) = ModelWeights::load_timed(&cfg.target_dir, &cfg.draft_dir)?;
+        let (kernels, ptx_ms) = ptx_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("PTX loader thread panicked"))??;
         let load_s = t0.elapsed().as_secs_f64();
+        let gb_s = if wt.transfer_ms > 0.0 {
+            (wt.total_bytes as f64 / 1e9) / (wt.transfer_ms / 1e3)
+        } else {
+            0.0
+        };
+        eprintln!(
+            "[load] ptx={:.1}ms(async) headers={:.1}ms alloc={:.1}ms transfer={:.1}ms (read_cpu={:.0}ms swizzle_cpu={:.0}ms, {:.1} GB/s) total={:.1}ms",
+            ptx_ms,
+            wt.headers_ms,
+            wt.alloc_ms,
+            wt.transfer_ms,
+            wt.read_cpu_ms,
+            wt.swizzle_cpu_ms,
+            gb_s,
+            load_s * 1e3,
+        );
 
-        // 4. Allocate Batched KV Caches
+        // 4. Allocate Batched KV Caches from a single GPU slab (1 cudaMalloc instead of 114)
+        let t_kv_bytes = b * 2 * cache_cap * HEAD_DIM * 2;
+        let d_kv_bytes = b * 8 * cache_cap * HEAD_DIM * 2;
+        let kv_arena_bytes =
+            (2 * T_LAYERS) * DeviceArena::align_up(t_kv_bytes)
+            + (2 * D_LAYERS) * DeviceArena::align_up(d_kv_bytes);
+        let mut kv_arena = DeviceArena::new(kv_arena_bytes)?;
+
         let mut t_kcache = Vec::with_capacity(T_LAYERS);
         let mut t_vcache = Vec::with_capacity(T_LAYERS);
-        let t_kv_bytes = b * 2 * cache_cap * HEAD_DIM * 2;
         for _ in 0..T_LAYERS {
-            t_kcache.push(DeviceBuf::alloc(t_kv_bytes)?);
-            t_vcache.push(DeviceBuf::alloc(t_kv_bytes)?);
+            t_kcache.push(kv_arena.suballoc(t_kv_bytes)?);
+            t_vcache.push(kv_arena.suballoc(t_kv_bytes)?);
         }
 
         let mut d_kcache = Vec::with_capacity(D_LAYERS);
         let mut d_vcache = Vec::with_capacity(D_LAYERS);
-        let d_kv_bytes = b * 8 * cache_cap * HEAD_DIM * 2;
         for _ in 0..D_LAYERS {
-            d_kcache.push(DeviceBuf::alloc(d_kv_bytes)?);
-            d_vcache.push(DeviceBuf::alloc(d_kv_bytes)?);
+            d_kcache.push(kv_arena.suballoc(d_kv_bytes)?);
+            d_vcache.push(kv_arena.suballoc(d_kv_bytes)?);
         }
 
         // 5. Allocate activation buffers
@@ -545,26 +720,7 @@ impl EngineInner {
         eos_ids: &[i32],
         max_new_tokens: usize,
     ) -> Result<i32> {
-        if prompt.is_empty() {
-            bail!("Prompt {} is empty", b);
-        }
-        if prompt.len() > self.max_m {
-            bail!(
-                "Prompt {} length ({}) exceeds allocated max_m ({})",
-                b,
-                prompt.len(),
-                self.max_m
-            );
-        }
-        if prompt.len() + self.k_blk > self.cache_cap {
-            bail!(
-                "Prompt {} length ({}) + k_blk ({}) exceeds cache_cap ({})",
-                b,
-                prompt.len(),
-                self.k_blk,
-                self.cache_cap
-            );
-        }
+        validate_prefill_bounds(b, self.b, prompt.len(), self.max_m, self.cache_cap)?;
         for &tok in prompt {
             if tok < 0 || (tok as usize) >= VOCAB_SIZE {
                 bail!("Prompt {} contains out-of-range token id {}", b, tok);
@@ -791,7 +947,12 @@ impl EngineInner {
             self.generated[b].push(tok0);
             self.done[b] = eos_ids.contains(&tok0)
                 || max_new_tokens <= 1
-                || (self.cur_pos[b] as usize) + self.k_blk >= self.cache_cap;
+                || is_slot_kv_exhausted(
+                    self.cur_pos[b],
+                    self.k_blk,
+                    self.cache_cap,
+                    self.use_dspark,
+                );
         }
         Ok(tok0)
     }
@@ -1423,6 +1584,7 @@ impl Engine<Ready> {
             }
         }
 
+        let mut h_pos = vec![1i32; b_count];
         let mut h_blk_ids = vec![MASK_TOK_ID; m_batch];
         let mut h_draft = vec![0i32; m_batch];
         let mut h_verify = vec![0i32; t_verify];
@@ -1444,12 +1606,29 @@ impl Engine<Ready> {
 
         let t_dec0 = Instant::now();
         loop {
+            for b in 0..b_count {
+                if !self.inner.done[b]
+                    && is_slot_kv_exhausted(
+                        self.inner.cur_pos[b],
+                        k_blk,
+                        self.inner.cache_cap,
+                        use_dspark,
+                    )
+                {
+                    self.inner.done[b] = true;
+                }
+            }
             let active_cnt = self.inner.done.iter().filter(|&&d| !d).count();
             if active_cnt == 0 {
                 break;
             }
 
             for b in 0..b_count {
+                h_pos[b] = if self.inner.done[b] {
+                    1
+                } else {
+                    self.inner.cur_pos[b]
+                };
                 h_blk_ids[b * k_blk] = self.inner.anchor_ids[b];
             }
 
@@ -1457,7 +1636,7 @@ impl Engine<Ready> {
                 cuda_check(
                     cudaMemcpyAsync(
                         self.inner.d_pos_per_req.as_mut_ptr(),
-                        self.inner.cur_pos.as_ptr() as *const c_void,
+                        h_pos.as_ptr() as *const c_void,
                         b_count * 4,
                         CUDA_MEMCPY_HOST_TO_DEVICE,
                         stream,
@@ -1515,15 +1694,24 @@ impl Engine<Ready> {
                     cuda_check(cudaStreamSynchronize(stream), "sync draft dspark")?;
                 }
 
-                // DSpark Top-K Survival Budget Planner
+                // DSpark Top-K Survival Budget Planner (capped to remaining KV capacity per slot)
                 let mut cands: Vec<(f32, usize)> = Vec::with_capacity(active_cnt * (k_blk - 1));
                 for b in 0..b_count {
                     if self.inner.done[b] {
                         verify_len[b] = 0;
                         continue;
                     }
+                    let max_vlen = kv_remaining_budget(
+                        self.inner.cur_pos[b],
+                        k_blk,
+                        self.inner.cache_cap,
+                    );
+                    if max_vlen == 0 {
+                        verify_len[b] = 0;
+                        continue;
+                    }
                     verify_len[b] = 1; // mandatory anchor
-                    for e in 1..k_blk {
+                    for e in 1..max_vlen {
                         cands.push((h_surv[b * k_blk + e], b));
                     }
                 }
@@ -1547,6 +1735,14 @@ impl Engine<Ready> {
                     }
                     rag_start[b] = ptr_idx;
                     let vlen = verify_len[b];
+                    validate_kv_write_range(
+                        b,
+                        b_count,
+                        self.inner.cur_pos[b],
+                        vlen,
+                        self.inner.cache_cap,
+                        "decode dspark verify",
+                    )?;
                     for i in 0..vlen {
                         if ptr_idx >= t_verify {
                             break;
@@ -1609,6 +1805,16 @@ impl Engine<Ready> {
                     cuda_check(cudaStreamSynchronize(stream), "sync verify dspark")?;
                 }
             } else {
+                for b in 0..b_count {
+                    validate_kv_write_range(
+                        b,
+                        b_count,
+                        h_pos[b],
+                        k_blk,
+                        self.inner.cache_cap,
+                        "decode fixed verify",
+                    )?;
+                }
                 unsafe {
                     cuda_check(cudaGraphLaunch(self.inner.exec_verify, stream), "launch verify")?;
                     cuda_check(
@@ -1683,6 +1889,14 @@ impl Engine<Ready> {
                     }
                 }
 
+                validate_kv_write_range(
+                    b,
+                    b_count,
+                    self.inner.cur_pos[b],
+                    accepted,
+                    self.inner.cache_cap,
+                    "decode ctx commit",
+                )?;
                 for i in 0..accepted {
                     h_ctx_req[v_base + i] = b as i32;
                     h_ctx_pos[v_base + i] = self.inner.cur_pos[b] + i as i32;
@@ -1695,7 +1909,12 @@ impl Engine<Ready> {
 
                 if hit_eos
                     || self.inner.generated[b].len() >= max_new_tokens
-                    || (self.inner.cur_pos[b] as usize) + k_blk >= self.inner.cache_cap
+                    || is_slot_kv_exhausted(
+                        self.inner.cur_pos[b],
+                        k_blk,
+                        self.inner.cache_cap,
+                        use_dspark,
+                    )
                 {
                     self.inner.done[b] = true;
                 }
@@ -1799,6 +2018,14 @@ impl Engine<Ready> {
         self.inner.done.iter().any(|&d| !d)
     }
 
+    pub fn mark_slot_done(&mut self, b: usize) {
+        mark_slot_done_in(&mut self.inner.done, b);
+    }
+
+    pub fn abort_all_slots(&mut self) {
+        abort_all_slots_in(&mut self.inner.done);
+    }
+
     pub fn new_serve_scratch(&self) -> ServeScratch {
         ServeScratch {
             h_pos: vec![1i32; self.inner.b],
@@ -1862,13 +2089,38 @@ impl Engine<Ready> {
         let use_dspark = self.inner.use_dspark;
         let stream = self.inner.stream;
 
+        let mut finished: Vec<(usize, &'static str)> = Vec::new();
+        let mut active_before_draft = 0usize;
         for b in 0..b_count {
+            if !self.inner.done[b]
+                && is_slot_kv_exhausted(
+                    self.inner.cur_pos[b],
+                    k_blk,
+                    self.inner.cache_cap,
+                    use_dspark,
+                )
+            {
+                self.inner.done[b] = true;
+                finished.push((b, "length"));
+            }
+            if !self.inner.done[b] {
+                active_before_draft += 1;
+            }
             scratch.h_pos[b] = if self.inner.done[b] {
                 1
             } else {
                 self.inner.cur_pos[b]
             };
             scratch.h_blk_ids[b * k_blk] = self.inner.anchor_ids[b];
+        }
+        if active_before_draft == 0 {
+            return Ok(ServeRoundOutcome {
+                finished,
+                active_streams: 0,
+                tokens_accepted: 0,
+                verified_slots: 0,
+                round_ms: t_round0.elapsed().as_secs_f64() * 1e3,
+            });
         }
 
         unsafe {
@@ -1935,25 +2187,37 @@ impl Engine<Ready> {
                 if self.inner.done[b] {
                     scratch.verify_len[b] = 0;
                 } else {
-                    scratch.verify_len[b] = 1;
-                    active_cnt += 1;
+                    let max_vlen = kv_remaining_budget(
+                        self.inner.cur_pos[b],
+                        k_blk,
+                        self.inner.cache_cap,
+                    );
+                    if max_vlen == 0 {
+                        scratch.verify_len[b] = 0;
+                    } else {
+                        scratch.verify_len[b] = 1;
+                        active_cnt += 1;
+                    }
                 }
             }
             let extra_budget = t_verify.saturating_sub(active_cnt);
             if extra_budget > 0 && k_blk > 1 {
                 let mut cands: Vec<(f32, usize)> = Vec::with_capacity(active_cnt * (k_blk - 1));
                 for b in 0..b_count {
-                    if self.inner.done[b] {
+                    if self.inner.done[b] || scratch.verify_len[b] == 0 {
                         continue;
                     }
-                    for j in 1..k_blk {
+                    let max_vlen = kv_remaining_budget(
+                        self.inner.cur_pos[b],
+                        k_blk,
+                        self.inner.cache_cap,
+                    );
+                    for j in 1..max_vlen {
                         cands.push((scratch.h_surv[b * k_blk + j], b));
                     }
                 }
                 if cands.len() > extra_budget {
-                    cands.select_nth_unstable_by(extra_budget, |a, b| {
-                        b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
-                    });
+                    cands.select_nth_unstable_by(extra_budget, |a, b| b.0.total_cmp(&a.0));
                     cands.truncate(extra_budget);
                 }
                 for (_, req_b) in cands {
@@ -1968,7 +2232,20 @@ impl Engine<Ready> {
             for b in 0..b_count {
                 scratch.rag_start[b] = off;
                 let vl = scratch.verify_len[b];
+                if vl > 0 {
+                    validate_kv_write_range(
+                        b,
+                        b_count,
+                        self.inner.cur_pos[b],
+                        vl,
+                        self.inner.cache_cap,
+                        "serve dspark verify",
+                    )?;
+                }
                 for j in 0..vl {
+                    if off >= t_verify {
+                        break;
+                    }
                     scratch.h_rag_tok[off] = scratch.h_draft[b * k_blk + j];
                     scratch.h_rag_req[off] = b as i32;
                     scratch.h_rag_pos[off] = self.inner.cur_pos[b] + j as i32;
@@ -2021,6 +2298,16 @@ impl Engine<Ready> {
                 cuda_check(cudaStreamSynchronize(stream), "serve sync verify")?;
             }
         } else {
+            for b in 0..b_count {
+                validate_kv_write_range(
+                    b,
+                    b_count,
+                    scratch.h_pos[b],
+                    k_blk,
+                    self.inner.cache_cap,
+                    "serve fixed verify",
+                )?;
+            }
             unsafe {
                 cuda_check(cudaGraphLaunch(self.inner.exec_verify, stream), "serve launch verify fixed")?;
                 cuda_check(
@@ -2053,7 +2340,6 @@ impl Engine<Ready> {
 
         scratch.h_ctx_req.fill(-1);
         scratch.h_ctx_pos.fill(0);
-        let mut finished: Vec<(usize, &'static str)> = Vec::new();
         let mut active_streams = 0usize;
         let mut tokens_accepted = 0usize;
         let mut verified_slots = 0usize;
@@ -2106,6 +2392,14 @@ impl Engine<Ready> {
                 }
             }
 
+            validate_kv_write_range(
+                b,
+                b_count,
+                self.inner.cur_pos[b],
+                accepted,
+                self.inner.cache_cap,
+                "serve ctx commit",
+            )?;
             for i in 0..accepted {
                 scratch.h_ctx_req[v_base + i] = b as i32;
                 scratch.h_ctx_pos[v_base + i] = self.inner.cur_pos[b] + i as i32;
@@ -2116,7 +2410,12 @@ impl Engine<Ready> {
             verified_slots += vlen;
 
             let hit_len = self.inner.generated[b].len() >= max_new_b
-                || (self.inner.cur_pos[b] as usize) + k_blk >= self.inner.cache_cap;
+                || is_slot_kv_exhausted(
+                    self.inner.cur_pos[b],
+                    k_blk,
+                    self.inner.cache_cap,
+                    use_dspark,
+                );
             if hit_eos || client_stopped || hit_len {
                 self.inner.done[b] = true;
                 let reason = if hit_eos || client_stopped {
@@ -2184,4 +2483,116 @@ pub struct ServeScratch {
     h_ctx_pos: Vec<i32>,
     verify_len: Vec<usize>,
     rag_start: Vec<usize>,
+}
+
+fn mark_slot_done_in(done: &mut [bool], b: usize) {
+    if b < done.len() {
+        done[b] = true;
+    }
+}
+
+fn abort_all_slots_in(done: &mut [bool]) {
+    done.fill(true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kv_remaining_budget_caps_to_k_blk_and_cache_cap() {
+        assert_eq!(kv_remaining_budget(0, 16, 128), 16);
+        assert_eq!(kv_remaining_budget(112, 16, 128), 16);
+        assert_eq!(kv_remaining_budget(120, 16, 128), 8);
+        assert_eq!(kv_remaining_budget(127, 16, 128), 1);
+        assert_eq!(kv_remaining_budget(128, 16, 128), 0);
+        assert_eq!(kv_remaining_budget(200, 16, 128), 0);
+        assert_eq!(kv_remaining_budget(-1, 16, 128), 0);
+    }
+
+    #[test]
+    fn slot_kv_exhausted_respects_dspark_and_fixed_k_modes() {
+        // DSpark mode: finishes once pos >= cache_cap - 1
+        assert!(!is_slot_kv_exhausted(0, 16, 128, true));
+        assert!(!is_slot_kv_exhausted(126, 16, 128, true));
+        assert!(is_slot_kv_exhausted(127, 16, 128, true));
+        assert!(is_slot_kv_exhausted(128, 16, 128, true));
+        assert!(is_slot_kv_exhausted(-1, 16, 128, true));
+
+        // Fixed-K mode: finishes once pos + k_blk > cache_cap or pos >= cache_cap - 1
+        assert!(!is_slot_kv_exhausted(0, 16, 128, false));
+        assert!(!is_slot_kv_exhausted(112, 16, 128, false));
+        assert!(is_slot_kv_exhausted(113, 16, 128, false));
+        assert!(is_slot_kv_exhausted(127, 16, 128, false));
+        assert!(is_slot_kv_exhausted(-1, 16, 128, false));
+    }
+
+    #[test]
+    fn validate_prefill_bounds_rejects_out_of_range_prompts() {
+        assert!(validate_prefill_bounds(0, 4, 1, 128, 128).is_ok());
+        assert!(validate_prefill_bounds(3, 4, 127, 128, 128).is_ok());
+        // Empty prompt
+        assert!(validate_prefill_bounds(0, 4, 0, 128, 128).is_err());
+        // prompt_len >= cache_cap must error cleanly
+        assert!(validate_prefill_bounds(0, 4, 128, 256, 128).is_err());
+        assert!(validate_prefill_bounds(0, 4, 129, 256, 128).is_err());
+        // prompt_len > max_m
+        assert!(validate_prefill_bounds(0, 4, 65, 64, 128).is_err());
+        // slot >= batch_size
+        assert!(validate_prefill_bounds(4, 4, 16, 128, 128).is_err());
+    }
+
+    #[test]
+    fn validate_kv_write_range_guards_all_boundaries() {
+        assert!(validate_kv_write_range(0, 4, 0, 128, 128, "test").is_ok());
+        assert!(validate_kv_write_range(3, 4, 112, 16, 128, "test").is_ok());
+        assert!(validate_kv_write_range(0, 4, 127, 1, 128, "test").is_ok());
+        // Out-of-bounds end
+        assert!(validate_kv_write_range(0, 4, 113, 16, 128, "test").is_err());
+        assert!(validate_kv_write_range(0, 4, 128, 1, 128, "test").is_err());
+        // Negative start_pos
+        assert!(validate_kv_write_range(0, 4, -1, 1, 128, "test").is_err());
+        // Out-of-bounds slot
+        assert!(validate_kv_write_range(4, 4, 0, 1, 128, "test").is_err());
+    }
+
+    #[test]
+    fn swa_window_constant_is_2048() {
+        assert_eq!(SWA_WINDOW, 2048);
+    }
+
+    #[test]
+    fn slot_done_and_abort_all_helpers_clear_active_state() {
+        let mut done = vec![false, false, true, false];
+        // Out-of-bounds index is a safe no-op.
+        mark_slot_done_in(&mut done, 4);
+        assert_eq!(done, vec![false, false, true, false]);
+
+        mark_slot_done_in(&mut done, 1);
+        assert_eq!(done, vec![false, true, true, false]);
+        assert!(done.iter().any(|&d| !d));
+
+        abort_all_slots_in(&mut done);
+        assert_eq!(done, vec![true, true, true, true]);
+        assert!(!done.iter().any(|&d| !d));
+    }
+
+    #[test]
+    fn total_cmp_candidate_selection_handles_nans_without_panicking() {
+        let mut cands = vec![
+            (0.2f32, 0usize),
+            (f32::NAN, 1),
+            (0.9, 2),
+            (-0.0, 3),
+            (0.7, 4),
+            (f32::NEG_INFINITY, 5),
+        ];
+        let extra_budget = 3;
+        cands.select_nth_unstable_by(extra_budget, |a, b| b.0.total_cmp(&a.0));
+        cands.truncate(extra_budget);
+        assert_eq!(cands.len(), 3);
+        let picked_slots: Vec<usize> = cands.iter().map(|&(_, b)| b).collect();
+        assert!(picked_slots.contains(&2));
+        assert!(picked_slots.contains(&4));
+    }
 }
