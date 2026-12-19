@@ -1,5 +1,9 @@
 # muse-glimmer-5090
 
+[![Release](https://img.shields.io/github/v/release/surya501/muse-glimmer-5090)](https://github.com/surya501/muse-glimmer-5090/releases)
+[![Build](https://github.com/surya501/muse-glimmer-5090/actions/workflows/release.yml/badge.svg)](https://github.com/surya501/muse-glimmer-5090/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 High-performance **NVIDIA Blackwell (`sm_120a`) CUDA kernels** and **DSpark** speculative decoding for Meta's **[Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)** paired with its **[DFlash-2 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)** on a single **GeForce RTX 5090** — reaching **6,321.7 effective tok/s** aggregate (**79.0 tok/s/stream** across 80 concurrent streams) and **240–445 tok/s** single-stream.
 
 ## Model & Algorithm Overview
