@@ -58,6 +58,9 @@ pub struct DecodeStats {
     pub avg_ctx_ms: f64,
     pub agg_tok_s: f64,
     pub per_stream_tok_s: f64,
+    pub prefill_tokens: usize,
+    pub prefill_ms: f64,
+    pub prefill_tok_s: f64,
     pub load_s: f64,
     #[allow(dead_code)]
     #[serde(skip_serializing)]
@@ -79,6 +82,8 @@ struct EngineInner {
     max_m: usize,
     cache_cap: usize,
     load_s: f64,
+    prefill_tokens: usize,
+    prefill_ms: f64,
 
     stream: cudaStream_t,
     cublas: cublasHandle_t,
@@ -413,6 +418,8 @@ impl Engine<Init> {
                 max_m,
                 cache_cap,
                 load_s,
+                prefill_tokens: 0,
+                prefill_ms: 0.0,
                 stream,
                 cublas,
                 lt,
@@ -821,9 +828,14 @@ impl Engine<Autotuned> {
                 prompts.len()
             );
         }
+        let t_pre0 = Instant::now();
+        let mut pre_toks = 0usize;
         for (b, prompt) in prompts.iter().enumerate() {
+            pre_toks += prompt.len();
             self.inner.prefill_slot(b, prompt, eos_ids, max_new_tokens)?;
         }
+        self.inner.prefill_tokens = pre_toks;
+        self.inner.prefill_ms = t_pre0.elapsed().as_secs_f64() * 1e3;
 
         Ok(Engine {
             inner: self.inner,
@@ -1763,6 +1775,13 @@ impl Engine<Ready> {
             avg_ctx_ms,
             agg_tok_s,
             per_stream_tok_s,
+            prefill_tokens: self.inner.prefill_tokens,
+            prefill_ms: self.inner.prefill_ms,
+            prefill_tok_s: if self.inner.prefill_ms > 0.0 {
+                self.inner.prefill_tokens as f64 / (self.inner.prefill_ms * 1e-3)
+            } else {
+                0.0
+            },
             load_s: self.inner.load_s,
             generated: std::mem::take(&mut self.inner.generated),
         })

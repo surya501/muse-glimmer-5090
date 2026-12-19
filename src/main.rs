@@ -261,7 +261,10 @@ fn main() -> Result<()> {
 
             writeln!(handle)?;
             eprintln!(
-                "\n[muse-glimmer-5090] {} tokens in {:.1} ms | {:.1} tok/s | MeanAcc={:.2}/{} | AvgRound={:.2} ms (Draft={:.2} Verify={:.2} Ctx={:.2})",
+                "\n[muse-glimmer-5090] Prefill: {} tok in {:.1} ms ({:.0} tok/s) | Decode: {} tokens in {:.1} ms | {:.1} tok/s | MeanAcc={:.2}/{} | AvgRound={:.2} ms (Draft={:.2} Verify={:.2} Ctx={:.2})",
+                stats.prefill_tokens,
+                stats.prefill_ms,
+                stats.prefill_tok_s,
                 stats.total_tokens_emitted,
                 stats.total_dec_ms,
                 stats.agg_tok_s,
@@ -321,11 +324,14 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&stats)?);
             } else {
                 println!(
-                    "RESULT mode={:<6} B={:2} K={:2} T={:3} | Rounds={:3} | Emitted={:5} | MeanAcc={:.2} / MeanVLen={:.2} (Eff={:.0}%) | AvgRound={:.2} ms (Draft={:.2} Verify={:.2} Ctx={:.2}) | AGG={:.1} tok/s | PerStream={:.1} tok/s",
+                    "RESULT mode={:<6} B={:2} K={:2} T={:3} | Prefill={:.0} tok/s ({} tok/{:.1} ms) | Rounds={:3} | Emitted={:5} | MeanAcc={:.2} / MeanVLen={:.2} (Eff={:.0}%) | AvgRound={:.2} ms (Draft={:.2} Verify={:.2} Ctx={:.2}) | AGG={:.1} tok/s | PerStream={:.1} tok/s",
                     stats.mode,
                     stats.batch_size,
                     stats.k_blk,
                     stats.t_verify,
+                    stats.prefill_tok_s,
+                    stats.prefill_tokens,
+                    stats.prefill_ms,
                     stats.rounds,
                     stats.total_tokens_emitted,
                     stats.mean_acc,

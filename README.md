@@ -35,6 +35,14 @@ Measured on a single **NVIDIA GeForce RTX 5090 (32 GiB GDDR7, Linux x86_64, CUDA
 | Balanced (`bench`) | DSpark | 16 | 16 | 128 | 4.99 / 10.42 (48%) | 20.60 ms | **2,684.7 tok/s** | **167.8 tok/s** |
 | **Peak Throughput (`bench`)** | **DSpark** | **80** | **6** | **256** | **3.30 / 3.95 (83.5%)** | **30.60 ms (7.60 / 22.77 / 0.23)** | **6,321.7 tok/s** | **79.0 tok/s** |
 
+### Prefill Throughput (`B = 1`, includes 5-layer Draft Context KV)
+
+| Prompt Length | Latency | Prefill Throughput |
+|---|---:|---:|
+| `pp512` | 43.9 ms | **11,674 tok/s** |
+| `pp1024` | 103.1 ms | **9,930 tok/s** |
+| `pp2048` | 284.9 ms | **7,189 tok/s** |
+
 ### Key Takeaways
 
 - **Interactive vs. Batch Scaling**: Up to `B = 8`, per-stream speed stays virtually flat (`227–241 tok/s/stream`), delivering **1,819 tok/s** aggregate at full interactive latency. Scaling to `B = 80, K = 6, T = 256` multiplies total throughput to **6,321.7 tok/s** while still sustaining **79 tok/s per stream**.
