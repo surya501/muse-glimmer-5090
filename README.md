@@ -85,7 +85,7 @@ cargo build --release --locked
 
 ### 5. OpenAI-Compatible HTTP & SSE Server (`serve`)
 
-Starts a multi-user OpenAI-compatible server (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/health`) with chunked SSE streaming (`stream: true`) and live DSpark slot recycling across `B` concurrent streams (defaults to `B = 8, K = 16, T = 64` for interactive ~227 tok/s/stream; pass `-b 1 -k 16 -t 0` for single-stream queued mode):
+Starts a multi-user OpenAI-compatible server (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/health`, Prometheus `/metrics`) with chunked SSE streaming (`stream: true`) and live DSpark slot recycling across `B` concurrent streams (defaults to `B = 8, K = 16, T = 64` for interactive ~227 tok/s/stream; pass `-b 1 -k 16 -t 0` for single-stream queued mode):
 
 ```bash
 ./target/release/muse-glimmer-5090 serve \
@@ -137,7 +137,7 @@ This repo focuses on raw Blackwell CUDA kernel performance for a single model ra
 - [ ] **Paged KV Cache & Prefix Caching (RadixAttention)**: Replace fixed per-stream KV buffers (`--cache-cap`) with a paged KV block allocator and prefix-tree KV reuse across requests sharing system prompts or multi-turn context.
 - [ ] **Full Sampling Controls**: Support temperature, `top_p`, `top_k`, `min_p`, repetition/presence/frequency penalties, seeded RNG, and logprobs (currently greedy argmax + stop strings + EOS IDs).
 - [ ] **Structured Outputs & Tool Calling**: Add grammar/JSON-Schema/regex-constrained decoding via fast FSM logit masks and tool/function-call output parsing.
-- [ ] **Production Serving & Observability**: Add Prometheus `/metrics` (TTFT, TPOT/ITL, KV utilization, DSpark acceptance/verify-efficiency stats), request queuing with timeouts, and memory-pressure preemption.
+- [x] **Prometheus Observability (`/metrics` & `/health`)**: Zero-dependency Prometheus text exposition for TTFT, decode round time, active/queued slots, token counts, and DSpark acceptance/verify efficiency.
 
 ## License
 

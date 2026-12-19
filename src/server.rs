@@ -4,10 +4,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use tokenizers::Tokenizer;
 
@@ -103,6 +103,7 @@ struct PendingRequest {
     prompt_ids: Vec<i32>,
     max_tokens: usize,
     stops: Vec<String>,
+    arrived_at: Instant,
     tx: mpsc::Sender<TokenEvent>,
 }
 
@@ -112,6 +113,117 @@ struct ActiveSlot {
     prev_text: String,
     stops: Vec<String>,
     tx: mpsc::Sender<TokenEvent>,
+}
+
+struct ServerMetrics {
+    started_at: Instant,
+    slot_capacity: usize,
+    active_slots: AtomicUsize,
+    queued_requests: AtomicUsize,
+    requests_ok: AtomicU64,
+    requests_err: AtomicU64,
+    prompt_tokens_total: AtomicU64,
+    generated_tokens_total: AtomicU64,
+    ttft_us_sum: AtomicU64,
+    ttft_count: AtomicU64,
+    decode_rounds_total: AtomicU64,
+    decode_round_us_sum: AtomicU64,
+    decode_active_stream_rounds: AtomicU64,
+    dspark_accepted_total: AtomicU64,
+    dspark_verified_total: AtomicU64,
+}
+
+impl ServerMetrics {
+    fn new(slot_capacity: usize) -> Self {
+        Self {
+            started_at: Instant::now(),
+            slot_capacity,
+            active_slots: AtomicUsize::new(0),
+            queued_requests: AtomicUsize::new(0),
+            requests_ok: AtomicU64::new(0),
+            requests_err: AtomicU64::new(0),
+            prompt_tokens_total: AtomicU64::new(0),
+            generated_tokens_total: AtomicU64::new(0),
+            ttft_us_sum: AtomicU64::new(0),
+            ttft_count: AtomicU64::new(0),
+            decode_rounds_total: AtomicU64::new(0),
+            decode_round_us_sum: AtomicU64::new(0),
+            decode_active_stream_rounds: AtomicU64::new(0),
+            dspark_accepted_total: AtomicU64::new(0),
+            dspark_verified_total: AtomicU64::new(0),
+        }
+    }
+
+    fn render_prometheus(&self) -> String {
+        let uptime = self.started_at.elapsed().as_secs_f64();
+        let active = self.active_slots.load(Ordering::Relaxed);
+        let queued = self.queued_requests.load(Ordering::Relaxed);
+        let req_ok = self.requests_ok.load(Ordering::Relaxed);
+        let req_err = self.requests_err.load(Ordering::Relaxed);
+        let prompt_toks = self.prompt_tokens_total.load(Ordering::Relaxed);
+        let gen_toks = self.generated_tokens_total.load(Ordering::Relaxed);
+        let ttft_s = self.ttft_us_sum.load(Ordering::Relaxed) as f64 * 1e-6;
+        let ttft_n = self.ttft_count.load(Ordering::Relaxed);
+        let rounds = self.decode_rounds_total.load(Ordering::Relaxed);
+        let round_s = self.decode_round_us_sum.load(Ordering::Relaxed) as f64 * 1e-6;
+        let stream_rounds = self.decode_active_stream_rounds.load(Ordering::Relaxed);
+        let acc = self.dspark_accepted_total.load(Ordering::Relaxed);
+        let ver = self.dspark_verified_total.load(Ordering::Relaxed);
+        let eff = if ver > 0 { acc as f64 / ver as f64 } else { 0.0 };
+        let mean_acc = if stream_rounds > 0 {
+            acc as f64 / stream_rounds as f64
+        } else {
+            0.0
+        };
+
+        format!(
+            "# HELP muse_server_uptime_seconds Server uptime in seconds.\n\
+             # TYPE muse_server_uptime_seconds gauge\n\
+             muse_server_uptime_seconds {uptime:.3}\n\
+             # HELP muse_slots_capacity Configured concurrent request slot capacity (B).\n\
+             # TYPE muse_slots_capacity gauge\n\
+             muse_slots_capacity {cap}\n\
+             # HELP muse_requests_active Currently active GPU decode slots.\n\
+             # TYPE muse_requests_active gauge\n\
+             muse_requests_active {active}\n\
+             # HELP muse_requests_queued Requests waiting in the admission queue.\n\
+             # TYPE muse_requests_queued gauge\n\
+             muse_requests_queued {queued}\n\
+             # HELP muse_requests_total Total HTTP inference requests by status.\n\
+             # TYPE muse_requests_total counter\n\
+             muse_requests_total{{status=\"ok\"}} {req_ok}\n\
+             muse_requests_total{{status=\"error\"}} {req_err}\n\
+             # HELP muse_tokens_prompt_total Total prompt tokens processed.\n\
+             # TYPE muse_tokens_prompt_total counter\n\
+             muse_tokens_prompt_total {prompt_toks}\n\
+             # HELP muse_tokens_generated_total Total generated tokens emitted.\n\
+             # TYPE muse_tokens_generated_total counter\n\
+             muse_tokens_generated_total {gen_toks}\n\
+             # HELP muse_ttft_seconds Time to first token across admitted requests.\n\
+             # TYPE muse_ttft_seconds summary\n\
+             muse_ttft_seconds_sum {ttft_s:.6}\n\
+             muse_ttft_seconds_count {ttft_n}\n\
+             # HELP muse_decode_rounds_total Total speculative decode rounds executed.\n\
+             # TYPE muse_decode_rounds_total counter\n\
+             muse_decode_rounds_total {rounds}\n\
+             # HELP muse_decode_round_seconds_sum Cumulative GPU decode round time in seconds.\n\
+             # TYPE muse_decode_round_seconds_sum counter\n\
+             muse_decode_round_seconds_sum {round_s:.6}\n\
+             # HELP muse_dspark_accepted_tokens_total Total accepted speculative tokens.\n\
+             # TYPE muse_dspark_accepted_tokens_total counter\n\
+             muse_dspark_accepted_tokens_total {acc}\n\
+             # HELP muse_dspark_verified_slots_total Total target verification slots executed.\n\
+             # TYPE muse_dspark_verified_slots_total counter\n\
+             muse_dspark_verified_slots_total {ver}\n\
+             # HELP muse_dspark_verify_efficiency Fraction of verified slots accepted (0..1).\n\
+             # TYPE muse_dspark_verify_efficiency gauge\n\
+             muse_dspark_verify_efficiency {eff:.4}\n\
+             # HELP muse_dspark_mean_accepted_tokens Mean accepted tokens per active stream round.\n\
+             # TYPE muse_dspark_mean_accepted_tokens gauge\n\
+             muse_dspark_mean_accepted_tokens {mean_acc:.4}\n",
+            cap = self.slot_capacity,
+        )
+    }
 }
 
 impl ActiveSlot {
@@ -305,8 +417,10 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
 
     let (req_tx, req_rx) = mpsc::channel::<PendingRequest>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(f64, f64, f64)>>();
+    let metrics = Arc::new(ServerMetrics::new(opts.batch_size));
 
     let worker_tok = Arc::clone(&tokenizer);
+    let worker_metrics = Arc::clone(&metrics);
     let eos_ids = tok_cfg.eos_token_ids.clone();
 
     // Dedicated GPU worker thread (CUDA context + captured graphs stay thread-local).
@@ -340,10 +454,19 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
                      b: usize,
                      req: PendingRequest,
                      eos_ids: &[i32],
-                     tokenizer: &Tokenizer| {
+                     tokenizer: &Tokenizer,
+                     metrics: &ServerMetrics| {
+            metrics.queued_requests.fetch_sub(1, Ordering::Relaxed);
             let prompt_tokens = req.prompt_ids.len();
             match engine.prefill_slot_for_serve(b, &req.prompt_ids, eos_ids, req.max_tokens) {
                 Ok((tok0_opt, finish_opt)) => {
+                    metrics
+                        .prompt_tokens_total
+                        .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
+                    let ttft_us = req.arrived_at.elapsed().as_micros() as u64;
+                    metrics.ttft_us_sum.fetch_add(ttft_us, Ordering::Relaxed);
+                    metrics.ttft_count.fetch_add(1, Ordering::Relaxed);
+
                     let mut active = ActiveSlot {
                         prompt_tokens,
                         emitted_u32: Vec::with_capacity(req.max_tokens.min(1024)),
@@ -353,17 +476,22 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
                     };
                     let mut stopped_early = false;
                     if let Some(tok0) = tok0_opt {
+                        metrics
+                            .generated_tokens_total
+                            .fetch_add(1, Ordering::Relaxed);
                         if !active.push_token(tok0, eos_ids, tokenizer) {
                             stopped_early = true;
                         }
                     }
                     if let Some(reason) = finish_opt {
+                        metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
                         let _ = active.tx.send(TokenEvent::Finished {
                             finish_reason: reason,
                             prompt_tokens,
                             completion_tokens: active.emitted_u32.len(),
                         });
                     } else if stopped_early {
+                        metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
                         let _ = active.tx.send(TokenEvent::Finished {
                             finish_reason: "stop",
                             prompt_tokens,
@@ -372,9 +500,11 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
                     } else {
                         slot_max_new[b] = req.max_tokens;
                         slots[b] = Some(active);
+                        metrics.active_slots.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 Err(e) => {
+                    metrics.requests_err.fetch_add(1, Ordering::Relaxed);
                     let _ = req.tx.send(TokenEvent::Error(e.to_string()));
                 }
             }
@@ -385,7 +515,16 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
             if !engine.has_active_slots() {
                 match req_rx.recv() {
                     Ok(first) => {
-                        admit(&mut engine, &mut slots, &mut slot_max_new, 0, first, &eos_ids, &worker_tok);
+                        admit(
+                            &mut engine,
+                            &mut slots,
+                            &mut slot_max_new,
+                            0,
+                            first,
+                            &eos_ids,
+                            &worker_tok,
+                            &worker_metrics,
+                        );
                     }
                     Err(_) => break,
                 }
@@ -396,7 +535,16 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
                 if engine.is_slot_free(b) && slots[b].is_none() {
                     match req_rx.try_recv() {
                         Ok(req) => {
-                            admit(&mut engine, &mut slots, &mut slot_max_new, b, req, &eos_ids, &worker_tok);
+                            admit(
+                                &mut engine,
+                                &mut slots,
+                                &mut slot_max_new,
+                                b,
+                                req,
+                                &eos_ids,
+                                &worker_tok,
+                                &worker_metrics,
+                            );
                         }
                         Err(mpsc::TryRecvError::Empty) => break,
                         Err(mpsc::TryRecvError::Disconnected) => return,
@@ -409,15 +557,36 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
             }
 
             match engine.step_serve_round(&mut scratch, &slot_max_new, &eos_ids, |b, tok| {
+                worker_metrics
+                    .generated_tokens_total
+                    .fetch_add(1, Ordering::Relaxed);
                 if let Some(slot) = slots[b].as_mut() {
                     slot.push_token(tok, &eos_ids, &worker_tok)
                 } else {
                     false
                 }
             }) {
-                Ok(finished) => {
-                    for (b, reason) in finished {
+                Ok(outcome) => {
+                    worker_metrics
+                        .decode_rounds_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    worker_metrics
+                        .decode_round_us_sum
+                        .fetch_add((outcome.round_ms * 1000.0) as u64, Ordering::Relaxed);
+                    worker_metrics
+                        .decode_active_stream_rounds
+                        .fetch_add(outcome.active_streams as u64, Ordering::Relaxed);
+                    worker_metrics
+                        .dspark_accepted_total
+                        .fetch_add(outcome.tokens_accepted as u64, Ordering::Relaxed);
+                    worker_metrics
+                        .dspark_verified_total
+                        .fetch_add(outcome.verified_slots as u64, Ordering::Relaxed);
+
+                    for (b, reason) in outcome.finished {
                         if let Some(slot) = slots[b].take() {
+                            worker_metrics.active_slots.fetch_sub(1, Ordering::Relaxed);
+                            worker_metrics.requests_ok.fetch_add(1, Ordering::Relaxed);
                             let _ = slot.tx.send(TokenEvent::Finished {
                                 finish_reason: reason,
                                 prompt_tokens: slot.prompt_tokens,
@@ -430,6 +599,8 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
                     eprintln!("[serve] GPU decode round error: {:#}", e);
                     for slot_opt in slots.iter_mut() {
                         if let Some(slot) = slot_opt.take() {
+                            worker_metrics.active_slots.fetch_sub(1, Ordering::Relaxed);
+                            worker_metrics.requests_err.fetch_add(1, Ordering::Relaxed);
                             let _ = slot.tx.send(TokenEvent::Error(e.to_string()));
                         }
                     }
@@ -455,6 +626,8 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
         v_t, v_d, load_s, mode, opts.cache_cap
     );
     eprintln!("OpenAI-compatible server listening on http://{}", addr);
+    eprintln!("  GET  /health");
+    eprintln!("  GET  /metrics              (Prometheus text format)");
     eprintln!("  GET  /v1/models");
     eprintln!("  POST /v1/chat/completions  (stream: true/false)");
     eprintln!("  POST /v1/completions       (stream: true/false)");
@@ -465,7 +638,8 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
         let tx = req_tx.clone();
         let tok = Arc::clone(&tokenizer);
         let ctr = Arc::clone(&req_counter);
-        thread::spawn(move || handle_http_request(request, tx, tok, ctr));
+        let met = Arc::clone(&metrics);
+        thread::spawn(move || handle_http_request(request, tx, tok, ctr, met));
     }
 
     Ok(())
@@ -476,6 +650,7 @@ fn handle_http_request(
     worker_tx: mpsc::Sender<PendingRequest>,
     tokenizer: Arc<Tokenizer>,
     counter: Arc<AtomicU64>,
+    metrics: Arc<ServerMetrics>,
 ) {
     let url = req.url().split('?').next().unwrap_or(req.url()).to_string();
     let method = req.method().clone();
@@ -493,7 +668,31 @@ fn handle_http_request(
     }
 
     if method == Method::Get && url == "/health" {
-        send_json(req, 200, &serde_json::json!({ "status": "ok" }));
+        send_json(
+            req,
+            200,
+            &serde_json::json!({
+                "status": "ok",
+                "active_slots": metrics.active_slots.load(Ordering::Relaxed),
+                "queued_requests": metrics.queued_requests.load(Ordering::Relaxed),
+                "slot_capacity": metrics.slot_capacity
+            }),
+        );
+        return;
+    }
+
+    if method == Method::Get && url == "/metrics" {
+        let body = metrics.render_prometheus();
+        let resp = Response::from_string(body)
+            .with_status_code(StatusCode(200))
+            .with_header(
+                Header::from_bytes(
+                    &b"Content-Type"[..],
+                    &b"text/plain; version=0.0.4; charset=utf-8"[..],
+                )
+                .unwrap(),
+            );
+        let _ = req.respond(resp);
         return;
     }
 
@@ -584,15 +783,19 @@ fn handle_http_request(
     }
 
     let (tok_tx, tok_rx) = mpsc::channel::<TokenEvent>();
+    metrics.queued_requests.fetch_add(1, Ordering::Relaxed);
     if worker_tx
         .send(PendingRequest {
             prompt_ids,
             max_tokens,
             stops,
+            arrived_at: Instant::now(),
             tx: tok_tx,
         })
         .is_err()
     {
+        metrics.queued_requests.fetch_sub(1, Ordering::Relaxed);
+        metrics.requests_err.fetch_add(1, Ordering::Relaxed);
         send_error(req, 503, "Inference worker is not running");
         return;
     }

@@ -1831,10 +1831,11 @@ impl Engine<Ready> {
         slot_max_new: &[usize],
         eos_ids: &[i32],
         mut on_token: F,
-    ) -> Result<Vec<(usize, &'static str)>>
+    ) -> Result<ServeRoundOutcome>
     where
         F: FnMut(usize, i32) -> bool,
     {
+        let t_round0 = Instant::now();
         let b_count = self.inner.b;
         let k_blk = self.inner.k_blk;
         let m_batch = self.inner.m_batch;
@@ -2034,11 +2035,15 @@ impl Engine<Ready> {
         scratch.h_ctx_req.fill(-1);
         scratch.h_ctx_pos.fill(0);
         let mut finished: Vec<(usize, &'static str)> = Vec::new();
+        let mut active_streams = 0usize;
+        let mut tokens_accepted = 0usize;
+        let mut verified_slots = 0usize;
 
         for b in 0..b_count {
             if self.inner.done[b] {
                 continue;
             }
+            active_streams += 1;
             let max_new_b = slot_max_new[b];
             let d_base = b * k_blk;
             let v_base = scratch.rag_start[b];
@@ -2088,6 +2093,8 @@ impl Engine<Ready> {
             }
             self.inner.cur_pos[b] += accepted as i32;
             self.inner.anchor_ids[b] = next_anc;
+            tokens_accepted += accepted;
+            verified_slots += vlen;
 
             let hit_len = self.inner.generated[b].len() >= max_new_b
                 || (self.inner.cur_pos[b] as usize) + k_blk >= self.inner.cache_cap;
@@ -2127,8 +2134,22 @@ impl Engine<Ready> {
             cuda_check(cudaStreamSynchronize(stream), "serve sync ctx")?;
         }
 
-        Ok(finished)
+        Ok(ServeRoundOutcome {
+            finished,
+            active_streams,
+            tokens_accepted,
+            verified_slots,
+            round_ms: t_round0.elapsed().as_secs_f64() * 1e3,
+        })
     }
+}
+
+pub struct ServeRoundOutcome {
+    pub finished: Vec<(usize, &'static str)>,
+    pub active_streams: usize,
+    pub tokens_accepted: usize,
+    pub verified_slots: usize,
+    pub round_ms: f64,
 }
 
 pub struct ServeScratch {
