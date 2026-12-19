@@ -1,0 +1,42 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary (zero CUDA SDK required)
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64-v3"
+        run: cargo build --release --locked
+
+      - name: Package release tarball and checksums
+        run: |
+          STAGE="muse-glimmer-5090-${GITHUB_REF_NAME}-linux-x86_64"
+          mkdir -p "${STAGE}/scripts"
+          cp target/release/muse-glimmer-5090 "${STAGE}/"
+          cp scripts/bo_sweep.py "${STAGE}/scripts/"
+          cp README.md "${STAGE}/"
+          cp LICENSE "${STAGE}/"
+          chmod +x "${STAGE}/muse-glimmer-5090" "${STAGE}/scripts/bo_sweep.py"
+          tar -czf "${STAGE}.tar.gz" "${STAGE}"
+          sha256sum "${STAGE}.tar.gz" > SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            muse-glimmer-5090-*.tar.gz
+            SHA256SUMS.txt
