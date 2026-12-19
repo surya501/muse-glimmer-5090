@@ -9,7 +9,7 @@ High-performance **NVIDIA Blackwell (`sm_120a` / `sm_121a`) CUDA kernels** and *
 
 - **4.0 MB standalone binary, zero `nvcc` required:** Precompiled Blackwell PTX (`sm_120a` + `sm_121a`) is embedded directly in the binary — no Python, no PyTorch, and no CUDA Toolkit required to build or run.
 - **Fast direct safetensors loading:** Streams Meta's raw Hugging Face `.safetensors` (`16.37 GiB` Target + Draft) straight to GPU with zero offline conversion (**0.99 s** warm page cache at `18.3 GB/s`; NVMe-bound on cold boot).
-- **5,381–6,378 tok/s aggregate at `B=80`** (via DSpark confidence-gated ragged verification), **254.6 tok/s** single-stream code (`1024 tok`, `MeanAcc 3.88`), **498.5–502.5 tok/s avg (`709.8 tok/s` peak)** on chat-templated code & JSON, and **15,743 tok/s** lossless BF16 FlashAttention-2 prefill at `pp8192` on RTX 5090.
+- **5,381–6,378 tok/s aggregate at `B=80`** (via DSpark confidence-gated ragged verification), **255.0 tok/s** single-stream code (`1024 tok`, `MeanAcc 3.88`), **514.9 tok/s avg (`736.3 tok/s` peak)** on chat-templated code, and **15,743 tok/s** lossless BF16 FlashAttention-2 prefill at `pp8192` on RTX 5090.
 
 ![RTX 5090 DSpark Scaling & Telemetry](assets/benchmarks.svg)
 
@@ -26,7 +26,7 @@ All 23 custom-fused **`sm_120a` CUDA kernels** live in [`csrc/muse_kernels.cuh`]
 - **RAII 3-Graph CUDA Graph Pipeline**: Draft (5-layer DFlash-2 + Top-16 + Selector), Target Verify (52-layer Muse-Glimmer + exact `hidden_states[id+1]` 5-layer target taps), and Batched Context KV Update (`0.23 ms`) execute as RAII-managed, shape-keyed CUDA Graphs with cuBLAS pre-capture warmup and `MUSE_CUDA_GRAPH=0` opt-out.
 - **5 Fused Draft Kernels (`-27` launches/round) & Best-Effort L2 Persistence**: Fused Draft embedding+RMSNorm, grouped-conv+NVFP4-quant, fused QKV norm+RoPE, non-causal GQA+NVFP4-quant, and grouped-conv+residual+RMSNorm cut 27 kernel launches per round, paired with best-effort L2 cache persistence on the hot Draft KV region.
 - **Hybrid Lossless `W4A16_NVFP4` & ModelOpt Static Input Scales**: Low-batch `M <= 32` runs route `self_attn.o_proj` through a lossless BF16-activation `W4A16_NVFP4` split-K kernel (default on, configurable via `MUSE_W4A16_MASK`), while `M > 32` stays on `cuBLASLt` `W4A4` with ModelOpt static `input_scale` applied across all 156 Target MLP layers and fused `SwiGLU + NVFP4 Quant` / 13-warp `Post-Norm + Residual + Pre-Norm + NVFP4 Quant` megakernels.
-- **Lossless BF16 Tensor Core FlashAttention-2 Prefill & 8-Warp Cooperative Decode GQA**: Prefill uses BF16 Tensor Core FlashAttention-2 (**15,328 tok/s** at `pp2048` — `2.1×` faster — and **15,743 tok/s** at `pp8192`, **14,522 tok/s** at `pp16384` in 100% lossless BF16), while decode splits KV positions across 8 warps/CTA (`256` threads) with `uint2` wide loads + single-cycle `exp2f` online softmax.
+- **Lossless BF16 Tensor Core FlashAttention-2 Prefill & 8-Warp Cooperative Decode GQA**: Prefill uses BF16 Tensor Core FlashAttention-2 (**16,101 tok/s** at `pp2048` — `2.1×` faster — and **15,743 tok/s** at `pp8192`, **14,522 tok/s** at `pp16384` in 100% lossless BF16), while decode splits KV positions across 8 warps/CTA (`256` threads) with `uint2` wide loads + single-cycle `exp2f` online softmax.
 - **DSpark Confidence-Gated Ragged Verification**: Packs variable-length high-survival draft prefixes into a static `T = 256` NVFP4 GEMM budget (**85.4%** verify efficiency at `B = 80`) and scatters accepted tokens back into draft KV caches in `0.23 ms`.
 - **Zero-`nvcc` Host Binary**: A thin Rust launcher (`4.0 MB`) embeds the LZMA2-compressed `sm_120a` + `sm_121a` PTX (`kernels/muse_sm120a.ptx.xz`, **30.8 KB**) and `dlopen`s CUDA/cuBLAS/cuBLASLt at runtime. Target (`14.59 GiB`) + Draft (`1.78 GiB`) require `>= 30 GiB` memory (**RTX 5090** or **DGX Spark GB10**).
 
@@ -38,8 +38,8 @@ Measured on a single **NVIDIA GeForce RTX 5090 (32 GiB GDDR7, Linux x86_64, CUDA
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | Single-Stream Prose (`bench`, 1K) | Fixed-K | 1 | 16 | 16 | 1.72 / 16.0 (11%) | 15.67 ms (2.15 / 13.37 / 0.15) | **109.7 tok/s** | **109.7 tok/s** |
 | Single-Stream Reasoning (`bench`, 1K) | Fixed-K | 1 | 16 | 16 | 3.95 / 16.0 (25%) | 15.53 ms (2.14 / 13.24 / 0.15) | **254.3 tok/s** | **254.3 tok/s** |
-| Single-Stream Code (`bench`, 1K) | Fixed-K | 1 | 16 | 16 | 3.88 / 16.0 (24%) | — | **254.6 tok/s** | **254.6 tok/s** |
-| 4-Stream Tutorial (`tutorial_c4`) | DSpark | 4 | 16 | 48 | — | — | **618.6 tok/s** | **154.7 tok/s** |
+| Single-Stream Code (`bench`, 1K) | Fixed-K | 1 | 16 | 16 | 3.88 / 16.0 (24%) | — | **255.0 tok/s** | **255.0 tok/s** |
+| 4-Stream Tutorial (`tutorial_c4`) | DSpark | 4 | 16 | 48 | — | — | **619.4 tok/s** | **154.9 tok/s** |
 | 4-Stream Code (`bench`) | DSpark | 4 | 16 | 48 | 3.94 / 13.59 (29%) | 16.70 ms (2.58 / 13.96 / 0.16) | **652.7 tok/s** | **163.2 tok/s** |
 | Small Batch (`bench`) | Fixed-K | 5 | 6 | 30 | 4.04 / 6.00 (67%) | 14.88 ms (2.11 / 12.61 / 0.16) | **1,176.3 tok/s** | **235.3 tok/s** |
 | Interactive (`bench`) | DSpark | 8 | 16 | 64 | 5.06 / 9.78 (52%) | 17.58 ms | **1,819.3 tok/s** | **227.4 tok/s** |
@@ -51,7 +51,7 @@ Measured on a single **NVIDIA GeForce RTX 5090 (32 GiB GDDR7, Linux x86_64, CUDA
 | Prompt Length | Latency | Prefill Throughput |
 |---|---:|---:|
 | `pp512` | 46 ms | **11,119 tok/s** |
-| `pp2048` | 134 ms (`2.1×` faster) | **15,328 tok/s** |
+| `pp2048` | 127 ms (`2.2×` faster) | **16,101 tok/s** |
 | `pp8192` | 520 ms | **15,743 tok/s** |
 | `pp16384` | 1.13 s | **14,522 tok/s** |
 
@@ -59,7 +59,7 @@ Measured on a single **NVIDIA GeForce RTX 5090 (32 GiB GDDR7, Linux x86_64, CUDA
 
 Measured against live `muse-glimmer-5090 serve` (greedy decoding, `reasoning_effort: "none"`, lossless BF16 KV cache):
 
-- **Chat-Templated Code & JSON**: **498.5–502.5 tok/s avg** (**709.8 tok/s peak**) with **6 / 6** Python code generation (AST + unit tests), **6 / 6** strict JSON output, and **5 / 5** logic reasoning (`25 / 28` functional suite).
+- **Chat-Templated Code & JSON**: **514.9 tok/s avg** (**736.3 tok/s peak**) on **6 / 6** Python code generation (AST + unit tests) and **452.6 tok/s avg** (**621.9 tok/s peak**) on **6 / 6** strict JSON output (`42.6 ms` median TTFT).
 - **Long-Context NIAH (`6 / 6`)**: 100% needle recall across `2,060`-token and `3,511`-token prompts, exercising `>2048` sliding-window attention (SWA) ring-buffer wraparound.
 
 ### Key Takeaways
