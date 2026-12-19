@@ -701,7 +701,7 @@ impl PtxKernels {
             launch(
                 self.muse_target_causal_gqa_gated_batched_bf16,
                 (32, t_verify as u32, 1),
-                (32, 1, 1),
+                (256, 1, 1),
                 stream,
                 &mut params,
                 "muse_target_causal_gqa_gated_batched_bf16",
@@ -787,7 +787,7 @@ impl PtxKernels {
             launch(
                 self.dflash2_noncausal_gqa_attn_batched_bf16,
                 (32, m_batch as u32, 1),
-                (32, 1, 1),
+                (256, 1, 1),
                 stream,
                 &mut params,
                 "dflash2_noncausal_gqa_attn_batched_bf16",
@@ -949,7 +949,7 @@ impl PtxKernels {
             launch(
                 self.muse_target_causal_gqa_gated_ragged_bf16,
                 (32, t_budget as u32, 1),
-                (32, 1, 1),
+                (256, 1, 1),
                 stream,
                 &mut params,
                 "muse_target_causal_gqa_gated_ragged_bf16",

@@ -799,7 +799,7 @@ extern "C" __global__ void muse_target_fused_qkvg_rope_write_bf16(
 //     Replaces 3 separate kernels per sublayer (post_norm_res_add + centered_rmsnorm + quant_act)!
 //     Grid: (M_pad), Block: 416 threads (13 warps, 1 thread = 1 exact 16-elem group for D=6656!)
 //     - If r >= M: zero-pads X_fp4 and X_scale_swz directly (no divergence on __syncthreads!).
-//     - Uses distinct s_w_post[13], s_w_next[13] SMEM arrays to avoid SMEM WAR hazards.
+//     - Uses distinct s_w_post[13], s_w_next[13] SMEM arrays -> 0 SMEM WAR hazards.
 // ============================================================================
 extern "C" __global__ void muse_target_fused_post_pre_quant_nvfp4_sm120(
     const __nv_bfloat16* __restrict__ sub_out,
@@ -1046,8 +1046,8 @@ extern "C" __global__ void muse_target_fused_qkvg_rope_write_batched_bf16(
   }
 }
 
-// 25. Batched Target Causal GQA Attention + Sigmoid Gate (uint2 + exp2f, Zero-SMEM!)
-//     Grid: (32, B * K_blk), Block: 32 threads (1 warp)
+// 25. Batched Target Causal GQA Attention + Sigmoid Gate (uint2 + exp2f, 8-Warp Split-KV!)
+//     Grid: (32, B * K_blk), Block: 256 threads (8 warps cooperatively split KV)
 extern "C" __global__ void muse_target_causal_gqa_gated_batched_bf16(
     const __nv_bfloat16* __restrict__ Q,
     const __nv_bfloat16* __restrict__ K_cache,
@@ -1059,10 +1059,11 @@ extern "C" __global__ void muse_target_causal_gqa_gated_batched_bf16(
     int K_blk,
     int max_cache_len,
     int sliding_window) {
-  const int qh = blockIdx.x;    // 0..31
-  const int t = blockIdx.y;     // 0 .. B*K_blk - 1
-  const int lane = threadIdx.x; // 0..31
-  if (t >= B * K_blk || lane >= 32) return;
+  const int qh = blockIdx.x;          // 0..31
+  const int t = blockIdx.y;           // 0 .. B*K_blk - 1
+  const int w = threadIdx.x >> 5;     // 0..7
+  const int lane = threadIdx.x & 31;  // 0..31
+  if (t >= B * K_blk) return;
 
   const int b = t / K_blk;
   const int local_t = t - b * K_blk;
@@ -1089,7 +1090,7 @@ extern "C" __global__ void muse_target_causal_gqa_gated_batched_bf16(
   const __nv_bfloat16* k_head_base = K_cache + head_base;
   const __nv_bfloat16* v_head_base = V_cache + head_base;
 
-  for (int pos = win_start; pos <= cur_pos; ++pos) {
+  for (int pos = win_start + w; pos <= cur_pos; pos += 8) {
     const int slot = pos & (max_cache_len - 1);
     const size_t kv_off = (size_t)slot * 128;
     const uint2 k_u2 = *reinterpret_cast<const uint2*>(k_head_base + kv_off);
@@ -1119,7 +1120,39 @@ extern "C" __global__ void muse_target_causal_gqa_gated_batched_bf16(
     m_max = new_max;
   }
 
-  const float inv_l = 1.0f / fmaxf(l_sum, 1e-20f);
+  __shared__ float sm_m[8];
+  __shared__ float sm_l[8];
+  __shared__ float4 sm_o[8 * 32];
+  if (lane == 0) {
+    sm_m[w] = m_max;
+    sm_l[w] = l_sum;
+  }
+  sm_o[w * 32 + lane] = make_float4(o0, o1, o2, o3);
+  __syncthreads();
+  if (w != 0) return;
+
+  float g_max = -1e30f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    if (sm_l[i] > 0.0f) g_max = fmaxf(g_max, sm_m[i]);
+  }
+  float g_l = 0.0f;
+  float go0 = 0.0f, go1 = 0.0f, go2 = 0.0f, go3 = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float li = sm_l[i];
+    if (li > 0.0f) {
+      const float scale = exp2f(sm_m[i] - g_max);
+      const float4 oi = sm_o[i * 32 + lane];
+      g_l += li * scale;
+      go0 += oi.x * scale;
+      go1 += oi.y * scale;
+      go2 += oi.z * scale;
+      go3 += oi.w * scale;
+    }
+  }
+
+  const float inv_l = 1.0f / fmaxf(g_l, 1e-20f);
   const size_t out_off = ((size_t)t * 32 + qh) * 128 + d0;
   const uint2 g_u2 = *reinterpret_cast<const uint2*>(gate_proj_out + out_off);
   const __nv_bfloat162* gb = reinterpret_cast<const __nv_bfloat162*>(&g_u2);
@@ -1127,11 +1160,11 @@ extern "C" __global__ void muse_target_causal_gqa_gated_batched_bf16(
   const float2 gf1 = __bfloat1622float2(gb[1]);
   __nv_bfloat162 ob[2];
   ob[0] = __floats2bfloat162_rn(
-      (o0 * inv_l) / (1.0f + __expf(-gf0.x)),
-      (o1 * inv_l) / (1.0f + __expf(-gf0.y)));
+      (go0 * inv_l) / (1.0f + __expf(-gf0.x)),
+      (go1 * inv_l) / (1.0f + __expf(-gf0.y)));
   ob[1] = __floats2bfloat162_rn(
-      (o2 * inv_l) / (1.0f + __expf(-gf1.x)),
-      (o3 * inv_l) / (1.0f + __expf(-gf1.y)));
+      (go2 * inv_l) / (1.0f + __expf(-gf1.x)),
+      (go3 * inv_l) / (1.0f + __expf(-gf1.y)));
   *reinterpret_cast<uint2*>(O + out_off) = *reinterpret_cast<const uint2*>(ob);
 }
 
@@ -1212,7 +1245,7 @@ extern "C" __global__ void dflash2_fused_qkv_norm_rope_batched_bf16(
 }
 
 // 27. Batched Draft Non-Causal GQA Attention (uint2 + exp2f, Zero-SMEM!)
-//     Grid: (32, B * K_blk), Block: 32 threads (1 warp)
+//     Grid: (32, B * K_blk), Block: 256 threads (8 warps cooperatively split KV)
 //     K_cache / V_cache layout: [B, 8, max_cache_len, 128]
 extern "C" __global__ void dflash2_noncausal_gqa_attn_batched_bf16(
     const __nv_bfloat16* __restrict__ Q_blk,
@@ -1226,10 +1259,11 @@ extern "C" __global__ void dflash2_noncausal_gqa_attn_batched_bf16(
     int blk_len,
     int max_cache_len,
     int sliding_window) {
-  const int qh = blockIdx.x;    // 0..31
-  const int t = blockIdx.y;     // 0 .. B*blk_len - 1
-  const int lane = threadIdx.x; // 0..31
-  if (t >= B * blk_len || lane >= 32) return;
+  const int qh = blockIdx.x;          // 0..31
+  const int t = blockIdx.y;           // 0 .. B*blk_len - 1
+  const int w = threadIdx.x >> 5;     // 0..7
+  const int lane = threadIdx.x & 31;  // 0..31
+  if (t >= B * blk_len) return;
 
   const int b = t / blk_len;
   const int ctx_len = d_ctx_len_per_req[b];
@@ -1253,7 +1287,7 @@ extern "C" __global__ void dflash2_noncausal_gqa_attn_batched_bf16(
   const __nv_bfloat16* k_head_base = K_cache + head_base;
   const __nv_bfloat16* v_head_base = V_cache + head_base;
 
-  for (int pos = ctx_start; pos < ctx_len; ++pos) {
+  for (int pos = ctx_start + w; pos < ctx_len; pos += 8) {
     const int slot = pos & (max_cache_len - 1);
     const size_t kv_off = (size_t)slot * 128;
     const uint2 k_u2 = *reinterpret_cast<const uint2*>(k_head_base + kv_off);
@@ -1284,7 +1318,7 @@ extern "C" __global__ void dflash2_noncausal_gqa_attn_batched_bf16(
   }
 
   const int blk_start = b * blk_len;
-  for (int k = 0; k < blk_len; ++k) {
+  for (int k = w; k < blk_len; k += 8) {
     const size_t blk_off = ((size_t)(blk_start + k) * 8 + kvh) * 128 + d0;
     const uint2 k_u2 = *reinterpret_cast<const uint2*>(K_blk + blk_off);
     const uint2 v_u2 = *reinterpret_cast<const uint2*>(V_blk + blk_off);
@@ -1313,10 +1347,42 @@ extern "C" __global__ void dflash2_noncausal_gqa_attn_batched_bf16(
     m_max = new_max;
   }
 
-  const float inv_l = 1.0f / fmaxf(l_sum, 1e-20f);
+  __shared__ float sm_m[8];
+  __shared__ float sm_l[8];
+  __shared__ float4 sm_o[8 * 32];
+  if (lane == 0) {
+    sm_m[w] = m_max;
+    sm_l[w] = l_sum;
+  }
+  sm_o[w * 32 + lane] = make_float4(o0, o1, o2, o3);
+  __syncthreads();
+  if (w != 0) return;
+
+  float g_max = -1e30f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    if (sm_l[i] > 0.0f) g_max = fmaxf(g_max, sm_m[i]);
+  }
+  float g_l = 0.0f;
+  float go0 = 0.0f, go1 = 0.0f, go2 = 0.0f, go3 = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float li = sm_l[i];
+    if (li > 0.0f) {
+      const float scale = exp2f(sm_m[i] - g_max);
+      const float4 oi = sm_o[i * 32 + lane];
+      g_l += li * scale;
+      go0 += oi.x * scale;
+      go1 += oi.y * scale;
+      go2 += oi.z * scale;
+      go3 += oi.w * scale;
+    }
+  }
+
+  const float inv_l = 1.0f / fmaxf(g_l, 1e-20f);
   __nv_bfloat162 ob[2];
-  ob[0] = __floats2bfloat162_rn(o0 * inv_l, o1 * inv_l);
-  ob[1] = __floats2bfloat162_rn(o2 * inv_l, o3 * inv_l);
+  ob[0] = __floats2bfloat162_rn(go0 * inv_l, go1 * inv_l);
+  ob[1] = __floats2bfloat162_rn(go2 * inv_l, go3 * inv_l);
   *reinterpret_cast<uint2*>(O_blk + ((size_t)t * 32 + qh) * 128 + d0) =
       *reinterpret_cast<const uint2*>(ob);
 }
@@ -1486,7 +1552,7 @@ extern "C" __global__ void dflash2_selector_walk_dspark_batched_bf16(
 // 30. DSpark Ragged Target Fused QKV+Gate Unpack + QK Norm + RoPE + KV Cache Write
 //     Grid: (66, T_budget), Block: 128 threads
 //     Reads request ID b = ragged_req_id[t] and position pos = ragged_pos[t].
-//     Padding slots (b < 0) skip KV cache writes safely.
+//     Padding slots (b < 0) skip KV cache writes cleanly.
 extern "C" __global__ void muse_target_fused_qkvg_rope_write_ragged_bf16(
     const __nv_bfloat16* __restrict__ Y_qkvg,
     __nv_bfloat16* __restrict__ Q_out,
@@ -1572,8 +1638,8 @@ extern "C" __global__ void muse_target_fused_qkvg_rope_write_ragged_bf16(
   }
 }
 
-// 31. DSpark Ragged Target Causal GQA Attention + Sigmoid Gate (uint2 + exp2f, Zero-SMEM!)
-//     Grid: (32, T_budget), Block: 32 threads (1 warp)
+// 31. DSpark Ragged Target Causal GQA Attention + Sigmoid Gate (uint2 + exp2f, 8-Warp Split-KV!)
+//     Grid: (32, T_budget), Block: 256 threads (8 warps cooperatively split KV)
 extern "C" __global__ void muse_target_causal_gqa_gated_ragged_bf16(
     const __nv_bfloat16* __restrict__ Q,
     const __nv_bfloat16* __restrict__ K_cache,
@@ -1585,16 +1651,19 @@ extern "C" __global__ void muse_target_causal_gqa_gated_ragged_bf16(
     int T_budget,
     int max_cache_len,
     int sliding_window) {
-  const int qh = blockIdx.x;    // 0..31
-  const int t = blockIdx.y;     // 0 .. T_budget - 1
-  const int lane = threadIdx.x; // 0..31
-  if (t >= T_budget || lane >= 32) return;
+  const int qh = blockIdx.x;          // 0..31
+  const int t = blockIdx.y;           // 0 .. T_budget - 1
+  const int w = threadIdx.x >> 5;     // 0..7
+  const int lane = threadIdx.x & 31;  // 0..31
+  if (t >= T_budget) return;
 
   const int b = ragged_req_id[t];
   const int d0 = lane << 2;
   const size_t out_off = ((size_t)t * 32 + qh) * 128 + d0;
   if (b < 0) {
-    *reinterpret_cast<uint2*>(O + out_off) = make_uint2(0u, 0u);
+    if (w == 0) {
+      *reinterpret_cast<uint2*>(O + out_off) = make_uint2(0u, 0u);
+    }
     return;
   }
 
@@ -1620,7 +1689,7 @@ extern "C" __global__ void muse_target_causal_gqa_gated_ragged_bf16(
   const __nv_bfloat16* k_head_base = K_cache + head_base;
   const __nv_bfloat16* v_head_base = V_cache + head_base;
 
-  for (int pos = win_start; pos <= cur_pos; ++pos) {
+  for (int pos = win_start + w; pos <= cur_pos; pos += 8) {
     const int slot = pos & (max_cache_len - 1);
     const size_t kv_off = (size_t)slot * 128;
     const uint2 k_u2 = *reinterpret_cast<const uint2*>(k_head_base + kv_off);
@@ -1650,18 +1719,50 @@ extern "C" __global__ void muse_target_causal_gqa_gated_ragged_bf16(
     m_max = new_max;
   }
 
-  const float inv_l = 1.0f / fmaxf(l_sum, 1e-20f);
+  __shared__ float sm_m[8];
+  __shared__ float sm_l[8];
+  __shared__ float4 sm_o[8 * 32];
+  if (lane == 0) {
+    sm_m[w] = m_max;
+    sm_l[w] = l_sum;
+  }
+  sm_o[w * 32 + lane] = make_float4(o0, o1, o2, o3);
+  __syncthreads();
+  if (w != 0) return;
+
+  float g_max = -1e30f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    if (sm_l[i] > 0.0f) g_max = fmaxf(g_max, sm_m[i]);
+  }
+  float g_l = 0.0f;
+  float go0 = 0.0f, go1 = 0.0f, go2 = 0.0f, go3 = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float li = sm_l[i];
+    if (li > 0.0f) {
+      const float scale = exp2f(sm_m[i] - g_max);
+      const float4 oi = sm_o[i * 32 + lane];
+      g_l += li * scale;
+      go0 += oi.x * scale;
+      go1 += oi.y * scale;
+      go2 += oi.z * scale;
+      go3 += oi.w * scale;
+    }
+  }
+
+  const float inv_l = 1.0f / fmaxf(g_l, 1e-20f);
   const uint2 g_u2 = *reinterpret_cast<const uint2*>(gate_proj_out + out_off);
   const __nv_bfloat162* gb = reinterpret_cast<const __nv_bfloat162*>(&g_u2);
   const float2 gf0 = __bfloat1622float2(gb[0]);
   const float2 gf1 = __bfloat1622float2(gb[1]);
   __nv_bfloat162 ob[2];
   ob[0] = __floats2bfloat162_rn(
-      (o0 * inv_l) / (1.0f + __expf(-gf0.x)),
-      (o1 * inv_l) / (1.0f + __expf(-gf0.y)));
+      (go0 * inv_l) / (1.0f + __expf(-gf0.x)),
+      (go1 * inv_l) / (1.0f + __expf(-gf0.y)));
   ob[1] = __floats2bfloat162_rn(
-      (o2 * inv_l) / (1.0f + __expf(-gf1.x)),
-      (o3 * inv_l) / (1.0f + __expf(-gf1.y)));
+      (go2 * inv_l) / (1.0f + __expf(-gf1.x)),
+      (go3 * inv_l) / (1.0f + __expf(-gf1.y)));
   *reinterpret_cast<uint2*>(O + out_off) = *reinterpret_cast<const uint2*>(ob);
 }
 

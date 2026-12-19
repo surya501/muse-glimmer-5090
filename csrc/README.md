@@ -80,16 +80,16 @@ All 23 kernels are compiled ahead-of-time with `nvcc -ptx -O3 -arch=sm_120a -x c
 | **Target Attention & Output (Prefill & Fixed)** | `muse_target_fused_qkvg_rope_write_bf16` | `(66, M)` / `128` | Single-stream prefill unpack of `[Q, K, V, Gate]`, weightless QK-norm (`×3.87`), NeoX RoPE, ring-buffer KV write. |
 | | `muse_target_causal_gqa_gated_bf16` | `(32, M)` / `32` | Single-stream prefill 16:1 GQA; 1 warp/head, zero SMEM, `uint2` loads, `exp2f` softmax, SWA (`W=2048`), fused sigmoid gate. |
 | | `muse_target_fused_qkvg_rope_write_batched_bf16` | `(66, B·K)` / `128` | Fixed-batch decode QKV+Gate unpack + QK-norm + RoPE + per-request KV cache write (`d_pos_per_req`). |
-| | `muse_target_causal_gqa_gated_batched_bf16` | `(32, B·K)` / `32` | Fixed-batch decode 16:1 GQA; zero SMEM, `uint2` + `exp2f` + SWA/full attention + fused sigmoid gate. |
+| | `muse_target_causal_gqa_gated_batched_bf16` | `(32, B·K)` / `256` | Fixed-batch decode 16:1 GQA; 8-warp cooperative Split-KV, `uint2` + `exp2f` + SWA/full attention + fused sigmoid gate. |
 | | `dflash2_argmax_batch_bf16` | `(M)` / `256` | Warp-shuffle + shared-memory exact vocabulary argmax (`V = 202048`) for target verification. |
 | **DFlash-2 Draft, Top-K & Selector** | `dflash2_qk_norm_rope_bf16` | `(8, M)` / `128` | Prefill per-head K RMSNorm + NeoX RoPE + ring-buffer KV write into draft context cache. |
 | | `dflash2_grouped_conv_batched_bf16` | `(⌈D/256⌉, B·K)` / `256` | Batched 2-tap dynamic grouped depthwise conv (`416` groups), request-isolated via `local_t = t % K_blk`. |
 | | `dflash2_fused_qkv_norm_rope_batched_bf16` | `(48, B·K)` / `128` | Batched draft unpack of `[Q(32), K(8), V(8)]` + learned QK RMSNorm + NeoX RoPE + `s_v_ratio` scaling. |
-| | `dflash2_noncausal_gqa_attn_batched_bf16` | `(32, B·K)` / `32` | Batched 4:1 GQA cross-attention over cached target context KV + non-causal `K_blk` draft block; zero SMEM, `uint2` + `exp2f`. |
+| | `dflash2_noncausal_gqa_attn_batched_bf16` | `(32, B·K)` / `256` | Batched 4:1 GQA cross-attention over cached target context KV + non-causal `K_blk` draft block; 8-warp Split-KV, `uint2` + `exp2f`. |
 | | `dflash2_topk16_stage1_bf16` | `(32, M)` / `256` | Split-V Stage 1: 32 vocab chunks/slot extract 512 partial Top-16 candidates per slot at high SM occupancy. |
 | | `dflash2_topk16_stage2_f32` | `(M)` / `256` | Split-V Stage 2: merges 512 partial candidates into exact Top-16 and applies `OUT_MUL` + `tanh` softcap (`20.0`). |
 | | `dflash2_selector_greedy_walk_batched_bf16` | `(B)` / `256` | Fixed-batch rank-256 `CandidateSelector` greedy walk over Top-16 candidates across `B` parallel streams. |
 | | `dflash2_selector_walk_dspark_batched_bf16` | `(B)` / `256` | DSpark `CandidateSelector` walk emitting both `draft_ids` and cumulative conditional survival probabilities `surv_probs`. |
 | **DSpark Ragged Verify & Ctx KV** | `muse_target_fused_qkvg_rope_write_ragged_bf16` | `(66, T)` / `128` | Ragged QKV+Gate unpack + QK-norm + RoPE + KV write indexed by `(d_rag_req[t], d_rag_pos[t])`; skips `b < 0` padding. |
-| | `muse_target_causal_gqa_gated_ragged_bf16` | `(32, T)` / `32` | Ragged 16:1 GQA (`uint2` + `exp2f` + SWA + sigmoid gate) indexed by `(d_rag_req[t], d_rag_pos[t])`; zeroes `b < 0` outputs. |
+| | `muse_target_causal_gqa_gated_ragged_bf16` | `(32, T)` / `256` | Ragged 16:1 GQA (8-warp Split-KV, `uint2` + `exp2f` + SWA + sigmoid gate) indexed by `(d_rag_req[t], d_rag_pos[t])`; zeroes `b < 0` outputs. |
 | | `dflash2_qk_norm_rope_ragged_write_bf16` | `(8, T)` / `128` | Batched context KV K-norm + RoPE + ragged scatter into `d_kcache`/`d_vcache` for accepted tokens (`d_ctx_req[t] >= 0`). |

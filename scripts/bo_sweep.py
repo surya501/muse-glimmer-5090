@@ -127,6 +127,8 @@ def eval_hardware(args, B, K, T):
             "mean_vlen": 0.0,
             "eff": 0.0,
             "round_ms": 0.0,
+            "prefill_tok_s": 0.0,
+            "prefill_ms": 0.0,
             "wall_s": time.time() - t0,
             "error": str(exc),
         }
@@ -145,6 +147,8 @@ def eval_hardware(args, B, K, T):
             "mean_vlen": 0.0,
             "eff": 0.0,
             "round_ms": 0.0,
+            "prefill_tok_s": 0.0,
+            "prefill_ms": 0.0,
             "wall_s": dt,
             "error": tail,
         }
@@ -162,6 +166,8 @@ def eval_hardware(args, B, K, T):
             "mean_vlen": 0.0,
             "eff": 0.0,
             "round_ms": 0.0,
+            "prefill_tok_s": 0.0,
+            "prefill_ms": 0.0,
             "wall_s": dt,
             "error": f"invalid JSON output: {exc}",
         }
@@ -176,6 +182,8 @@ def eval_hardware(args, B, K, T):
         "mean_vlen": float(data["mean_vlen"]),
         "eff": float(data["eff_pct"]),
         "round_ms": float(data["avg_round_ms"]),
+        "prefill_tok_s": float(data.get("prefill_tok_s", 0.0)),
+        "prefill_ms": float(data.get("prefill_ms", 0.0)),
         "wall_s": dt,
         "error": None,
     }
@@ -192,11 +200,23 @@ def main():
     parser.add_argument("--trials", type=int, default=22, help="Number of BO trials")
     parser.add_argument("--max-new", type=int, default=256, help="Max new tokens per stream")
     parser.add_argument("--cache-cap", type=int, default=1024, help="KV cache capacity (power of two)")
+    parser.add_argument(
+        "--min-per-stream",
+        type=float,
+        default=0.0,
+        help="Minimum per-stream tok/s SLO constraint (0 = unconstrained max aggregate)",
+    )
+    parser.add_argument(
+        "--out-json",
+        default=None,
+        help="Optional output path to save full trial history and summary as JSON",
+    )
     args = parser.parse_args()
 
     cands = make_candidates()
     X_all = np.array([encode(b, k, t) for (b, k, t) in cands])
-    print(f"Bayesian Optimization over {len(cands)} valid (B, K, T) configs ({args.trials} RTX 5090 trials)")
+    slo_note = f", SLO PerStream>={args.min_per_stream:.0f} tok/s" if args.min_per_stream > 0 else ""
+    print(f"Bayesian Optimization over {len(cands)} valid (B, K, T) configs ({args.trials} RTX 5090 trials{slo_note})")
 
     init_pts = [
         (8, 16, 64),
@@ -204,7 +224,7 @@ def main():
         (32, 8, 256),
         (48, 8, 256),
         (64, 6, 256),
-        (72, 6, 320),
+        (80, 6, 256),
     ]
     evaluated = {}
     history = []
@@ -237,9 +257,17 @@ def main():
         print("\nAll initial trials failed; aborting BO sweep.", file=sys.stderr)
         sys.exit(1)
 
+    def objective(r):
+        if r["error"] is not None:
+            return 0.0
+        if args.min_per_stream > 0.0 and r["per_stream"] < args.min_per_stream:
+            ratio = r["per_stream"] / args.min_per_stream
+            return r["agg"] * (ratio * ratio) * 0.25
+        return r["agg"]
+
     while trial <= args.trials:
         X_tr = np.array([encode(r["B"], r["K"], r["T"]) for r in history])
-        y_tr = np.array([r["agg"] for r in history])
+        y_tr = np.array([objective(r) for r in history])
         mu, sigma = gp_predict(X_tr, y_tr, X_all)
         ei = expected_improvement(mu, sigma, np.max(y_tr), xi=25.0)
         for i, key in enumerate(cands):
@@ -282,6 +310,32 @@ def main():
                 f"  PerStream >= {tier:3d} tok/s: B={r['B']:2d} K={r['K']:2d} T={r['T']:3d} ({r['mode']:6s}) -> "
                 f"AGG={r['agg']:6.1f} tok/s (PerStream={r['per_stream']:5.1f}, Round={r['round_ms']:5.2f} ms)"
             )
+
+    best_slo = None
+    if args.min_per_stream > 0.0:
+        slo_elig = [r for r in valid if r["per_stream"] >= args.min_per_stream]
+        if slo_elig:
+            best_slo = max(slo_elig, key=lambda x: x["agg"])
+            print(
+                f"\nBEST MEETING SLO (PerStream >= {args.min_per_stream:.0f} tok/s): "
+                f"B={best_slo['B']}, K={best_slo['K']}, T={best_slo['T']} ({best_slo['mode']}) -> "
+                f"{best_slo['agg']:.1f} tok/s ({best_slo['per_stream']:.1f} tok/s/stream, Round={best_slo['round_ms']:.2f} ms)"
+            )
+        else:
+            print(f"\nNo trial met PerStream >= {args.min_per_stream:.0f} tok/s.")
+
+    if args.out_json:
+        payload = {
+            "min_per_stream": args.min_per_stream,
+            "cache_cap": args.cache_cap,
+            "max_new": args.max_new,
+            "best": best,
+            "best_slo": best_slo,
+            "trials": history,
+        }
+        with open(args.out_json, "w") as f:
+            json.dump(payload, f, indent=2)
+        print(f"\nSaved {len(history)} trials to {args.out_json}")
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Model-Muse--Glimmer--1.5--30B--NVFP4-yellow)](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)
 
-High-performance **NVIDIA Blackwell (`sm_120a`) CUDA kernels** and **DSpark** speculative decoding for Meta's **[Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)** paired with its **[DFlash-2 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)** on a single **GeForce RTX 5090** — reaching **6,321.7 effective tok/s** aggregate (**79.0 tok/s/stream** across 80 concurrent streams) and **240–445 tok/s** single-stream.
+High-performance **NVIDIA Blackwell (`sm_120a`) CUDA kernels** and **DSpark** speculative decoding for Meta's **[Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)** paired with its **[DFlash-2 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)** on a single **GeForce RTX 5090** — reaching **6,377.8 effective tok/s** aggregate (**79.7 tok/s/stream** across 80 concurrent streams) and **240–445 tok/s** single-stream.
 
 ## Model & Algorithm Overview
 
@@ -19,7 +19,7 @@ All 23 custom-fused **`sm_120a` CUDA kernels** live in [`csrc/muse_kernels.cuh`]
 
 - **3-Graph Full CUDA Graph Pipeline**: Draft (5-layer DFlash-2 + Top-16 + Selector), Target Verify (52-layer Muse-Glimmer + 5-layer hidden capture), and Batched Context KV Update (`0.23 ms`) execute as persistent CUDA Graphs with zero per-layer CPU launch overhead.
 - **Fused NVFP4 (`e2m1` + UE4M3) & `128×4` Swizzled Scales**: Fused `SwiGLU + NVFP4 Quant` and a 13-warp (`416`-thread) `Post-Norm + Residual + Pre-Norm + NVFP4 Quant` megakernel emit packed FP4 + `128×4` swizzled E4M3 scales directly for `cuBLASLt` Tensor Cores — eliminating 208 launches and 2× BF16 HBM round trips per 52-layer pass.
-- **Zero-SMEM Vectorized Gated GQA**: 1-warp-per-head `uint2` loads + single-cycle `exp2f` online softmax across Sliding Window (`W = 2048`) and full attention layers, paired with fused `QKV + Gate + QK-RMSNorm + RoPE + KV Write`.
+- **8-Warp Cooperative Split-KV Gated GQA**: Decode attention splits KV positions across 8 warps/CTA (`256` threads) with `uint2` wide loads + single-cycle `exp2f` online softmax (keeping 1K-token decode flat at **15.3–15.6 ms/step**), while prefill uses zero-SMEM 1-warp GQA (**11,674 tok/s** at `pp512`), paired with fused `QKV + Gate + QK-RMSNorm + RoPE + KV Write`.
 - **DSpark Confidence-Gated Ragged Verification**: Packs variable-length high-survival draft prefixes into a static `T = 256` NVFP4 GEMM budget (**83.5%** verify efficiency) and scatters accepted tokens back into draft KV caches in `0.23 ms`.
 - **Zero-`nvcc` Host Binary**: A thin Rust launcher (~`4 MB`) embeds the LZMA2-compressed `sm_120a` PTX (`kernels/muse_sm120a.ptx.xz`, **30.8 KB**) and `dlopen`s CUDA/cuBLAS/cuBLASLt at runtime. Target (`14.59 GiB`) + Draft (`1.78 GiB`) require `>= 30 GiB` VRAM (**RTX 5090 only**).
 
@@ -29,14 +29,14 @@ Measured on a single **NVIDIA GeForce RTX 5090 (32 GiB GDDR7, Linux x86_64, CUDA
 
 | Operating Point | Mode | Batch (`B`) | Draft (`K`) | Verify Budget (`T`) | Mean Acc / Verified (Eff) | Avg Round (Draft / Verify / Ctx) | Aggregate Throughput | Per-Stream Speed |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| Single-Stream Prose (`bench`) | Fixed-K | 1 | 16 | 16 | 1.89 / 16.0 (12%) | 15.19 ms (2.09 / 12.95 / 0.15) | **124.3 tok/s** | **124.3 tok/s** |
-| Single-Stream Reasoning (`bench`) | Fixed-K | 1 | 16 | 16 | 2.97 / 16.0 (19%) | 16.13 ms (2.18 / 13.80 / 0.15) | **183.8 tok/s** | **183.8 tok/s** |
+| Single-Stream Prose (`bench`, 1K) | Fixed-K | 1 | 16 | 16 | 1.72 / 16.0 (11%) | 15.67 ms (2.15 / 13.37 / 0.15) | **109.7 tok/s** | **109.7 tok/s** |
+| Single-Stream Reasoning (`bench`, 1K) | Fixed-K | 1 | 16 | 16 | 3.95 / 16.0 (25%) | 15.53 ms (2.14 / 13.24 / 0.15) | **254.3 tok/s** | **254.3 tok/s** |
 | Single-Stream Code (`run`) | Fixed-K | 1 | 16 | 16 | 3.54 / 16.0 (22%) | 14.71 ms (2.05 / 12.51 / 0.15) | **240.9 tok/s** | **240.9 tok/s** |
 | 4-Stream Code (`bench`) | DSpark | 4 | 16 | 48 | 3.94 / 13.59 (29%) | 16.70 ms (2.58 / 13.96 / 0.16) | **652.7 tok/s** | **163.2 tok/s** |
 | Small Batch (`bench`) | Fixed-K | 5 | 6 | 30 | 4.04 / 6.00 (67%) | 14.88 ms (2.11 / 12.61 / 0.16) | **1,176.3 tok/s** | **235.3 tok/s** |
 | Interactive (`bench`) | DSpark | 8 | 16 | 64 | 5.06 / 9.78 (52%) | 17.58 ms | **1,819.3 tok/s** | **227.4 tok/s** |
 | Balanced (`bench`) | DSpark | 16 | 16 | 128 | 4.99 / 10.42 (48%) | 20.60 ms | **2,684.7 tok/s** | **167.8 tok/s** |
-| **Peak Throughput (`bench`)** | **DSpark** | **80** | **6** | **256** | **3.30 / 3.95 (83.5%)** | **30.60 ms (7.60 / 22.77 / 0.23)** | **6,321.7 tok/s** | **79.0 tok/s** |
+| **Peak Throughput (`bench`)** | **DSpark** | **80** | **6** | **256** | **3.15 / 3.69 (85.4%)** | **31.28 ms (7.90 / 23.16 / 0.23)** | **6,377.8 tok/s** | **79.7 tok/s** |
 
 ### Prefill Throughput (`B = 1`, includes 5-layer Draft Context KV)
 
