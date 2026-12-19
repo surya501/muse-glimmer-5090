@@ -1,5 +1,6 @@
 use crate::config::load_token_config;
 use crate::engine::{Engine, EngineConfig, Init};
+use crate::sampling::SamplingRequest;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
@@ -72,6 +73,8 @@ struct ChatCompletionRequest {
     stop: Option<StopParam>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(flatten)]
+    sampling: SamplingRequest,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +90,8 @@ struct CompletionRequest {
     stream_options: Option<StreamOptions>,
     #[serde(default)]
     stop: Option<StopParam>,
+    #[serde(flatten)]
+    sampling: SamplingRequest,
 }
 
 #[derive(Serialize)]
@@ -930,7 +935,16 @@ fn handle_http_request(
     }
 
     let is_chat = url == "/v1/chat/completions";
-    let (model_name, prompt_str, max_tokens, stream, include_usage, stops, parse_thinking) = if is_chat {
+    let (
+        model_name,
+        prompt_str,
+        max_tokens,
+        stream,
+        include_usage,
+        stops,
+        parse_thinking,
+        sampling_params,
+    ) = if is_chat {
         match serde_json::from_str::<ChatCompletionRequest>(&body) {
             Ok(parsed) => {
                 if parsed.messages.is_empty() {
@@ -960,6 +974,7 @@ fn handle_http_request(
                     inc_usage,
                     stops,
                     reasoning_strength.is_some(),
+                    parsed.sampling.into_params(),
                 )
             }
             Err(e) => {
@@ -981,6 +996,7 @@ fn handle_http_request(
                     inc_usage,
                     stops,
                     false,
+                    parsed.sampling.into_params(),
                 )
             }
             Err(e) => {
@@ -990,6 +1006,21 @@ fn handle_http_request(
             }
         }
     };
+
+    if let Err(msg) = sampling_params.validate() {
+        metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+        send_error(req, 400, msg);
+        return;
+    }
+    if !sampling_params.is_greedy() {
+        metrics.requests_err.fetch_add(1, Ordering::Relaxed);
+        send_error(
+            req,
+            501,
+            "Non-greedy sampling (temperature > 0), repetition/presence/frequency penalties, and logprobs are pending the CUDA target logit-sampling kernel (TODO(cuda)). Omit sampling parameters or set temperature=0 to use greedy decoding.",
+        );
+        return;
+    }
 
     let enc = match tokenizer.encode(prompt_str.as_str(), !is_chat) {
         Ok(e) => e,

@@ -157,7 +157,7 @@ This repo focuses on raw Blackwell CUDA kernel performance for a single model ra
 - [x] **Live Multi-User Slot Recycling**: Fixed-`B` DSpark slot recycling admits incoming HTTP requests into free slots between decode rounds and releases slots on EOS, stop strings, or client disconnect.
 - [ ] **Chunked Prefill & Dynamic Batch Sizing**: Interleave chunked prefills so long prompts do not pause active decodes, and dynamically scale across multi-shape CUDA Graph buckets (`B ∈ {1, 2, 4, 8, 16, 32, 64, 80}`).
 - [ ] **Paged KV Cache & Prefix Caching (RadixAttention)**: Replace fixed per-stream KV buffers (`--cache-cap`) with a paged KV block allocator and prefix-tree KV reuse across requests sharing system prompts or multi-turn context.
-- [ ] **Full Sampling Controls**: Support temperature, `top_p`, `top_k`, `min_p`, repetition/presence/frequency penalties, seeded RNG, and logprobs (currently greedy argmax + stop strings + EOS IDs).
+- [ ] **Full Sampling Controls**: Pure-Rust OpenAI parameter parsing, validation, seeded PRNG, per-slot token history, and exact rejection-sampling scaffolding are implemented in [`src/sampling.rs`](src/sampling.rs) (non-greedy requests return `501 Not Implemented` rather than silently ignoring controls); only the GPU target logit-warping/sampling CUDA kernel remains as TODO.
 - [ ] **Structured Outputs & Tool Calling**: Add grammar/JSON-Schema/regex-constrained decoding via fast FSM logit masks and tool/function-call output parsing.
 - [x] **Prometheus Observability (`/metrics` & `/health`)**: Zero-dependency Prometheus text exposition for TTFT, decode round time, active/queued slots, token counts, and DSpark acceptance/verify efficiency.
 

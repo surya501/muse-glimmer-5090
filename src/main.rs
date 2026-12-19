@@ -3,6 +3,7 @@ mod cublas_lt;
 mod cuda_ffi;
 mod engine;
 mod kernels;
+mod sampling;
 mod server;
 mod weights;
 
