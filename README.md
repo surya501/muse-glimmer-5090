@@ -191,7 +191,6 @@ This repo focuses on raw Blackwell CUDA kernel performance for a single model â€
 - [x] **Lossless BF16 FlashAttention-2 Prefill & SWA-2048 Ring KV**: `16,101 tok/s` at 2K, `14,522 tok/s` at 16K, and `256K` lossless BF16 context on 32 GB (`5.5Ã—` less KV VRAM/token).
 - [x] **Hybrid Precision & Launch Optimization**: ModelOpt static `input_scale` on all 156 Target MLPs, lossless `W4A16_NVFP4` on `self_attn.o_proj`, exact `hidden_states[id+1]` 5-layer taps, 5 fused Draft kernels, L2 cache persistence, shape-keyed RAII CUDA Graphs, and disk-backed `cuBLASLt` plan cache.
 - [ ] **Physical DGX Spark (`sm_121a`) Hardware Benchmark**: Measure and tune end-to-end throughput on physical GB10 hardware.
-- [ ] **Multi-Vendor AMD ROCm Backend**: Introduce a thin `GpuBackend` trait (`dlopen("libamdhip64.so")` + embedded `.hsaco.xz`) targeting 32 GB+ AMD GPUs (`gfx1201`, `gfx942`, `gfx1151`).
 
 ### 2. Decoding & Sampling
 - [x] **Greedy Speculative Decoding**: Fixed-K and DSpark confidence-gated ragged verification (`K=1 == K=16` bit-identical greedy equivalence).
