@@ -9,7 +9,7 @@ High-performance **NVIDIA Blackwell (`sm_120a` / `sm_121a`) CUDA kernels** and *
 
 - **4.0 MB standalone binary, zero `nvcc` required:** Precompiled Blackwell PTX (`sm_120a` + `sm_121a`) is embedded directly in the binary — no Python, no PyTorch, and no CUDA Toolkit required to build or run.
 - **Fast direct safetensors loading:** Streams Meta's raw Hugging Face `.safetensors` (`16.37 GiB` Target + Draft) straight to GPU with zero offline conversion (**0.99 s** warm page cache at `18.3 GB/s`; NVMe-bound on cold boot).
-- **5,381–6,378 tok/s aggregate at `B=80`** (via DSpark confidence-gated ragged verification), **255.0 tok/s** single-stream code (`1024 tok`, `MeanAcc 3.88`), **514.9 tok/s avg (`736.3 tok/s` peak)** on chat-templated code, and **15,743 tok/s** lossless BF16 FlashAttention-2 prefill at `pp8192` on RTX 5090.
+- **5,381–6,378 tok/s aggregate at `B=80`** (via DSpark confidence-gated ragged verification), **255.0 tok/s** single-user code (`1024 tok`, `MeanAcc 3.88`), **514.9 tok/s avg (`736.3 tok/s` peak)** on chat-templated code, and **15,743 tok/s** lossless BF16 FlashAttention-2 prefill at `pp8192` on RTX 5090.
 
 ![RTX 5090 DSpark Scaling & Telemetry](assets/benchmarks.svg)
 
@@ -17,7 +17,7 @@ High-performance **NVIDIA Blackwell (`sm_120a` / `sm_121a`) CUDA kernels** and *
 
 - **[Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)** (released by [Meta Models](https://huggingface.co/meta-models) under Apache 2.0) is a dense ~30B-parameter causal transformer tuned for coding, agentic workflows, and long context, quantization-aware-trained in native **NVFP4** (`e2m1` weights + E4M3 micro-block scales) for NVIDIA Blackwell Tensor Cores.
 - **[DFlash-2](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)** is a 5-layer speculative drafter conditioned on intermediate target hidden states that predicts a block of `K` candidate tokens in parallel each round.
-- **DSpark** is a confidence-gated ragged verification scheduler on top of DFlash-2: instead of verifying all `B × K` draft tokens in a large batch, it ranks per-token survival probabilities and packs variable-length prefixes across all `B` concurrent streams into a fixed hardware-optimal token budget `T` (e.g., `B = 80, K = 6, T = 256`).
+- **DSpark** is a confidence-gated ragged verification scheduler on top of DFlash-2: instead of verifying all `B × K` draft tokens in a large batch, it ranks per-token survival probabilities and packs variable-length prefixes across all `B` concurrent users into a fixed hardware-optimal token budget `T` (e.g., `B = 80, K = 6, T = 256`).
 
 ## CUDA Performance Highlights
 
@@ -34,13 +34,13 @@ All 23 custom-fused **`sm_120a` CUDA kernels** live in [`csrc/muse_kernels.cuh`]
 
 Measured on a single **NVIDIA GeForce RTX 5090 (32 GiB GDDR7, Linux x86_64, CUDA 13.x)** with lossless **BF16 KV cache** (`16.37 GiB` raw safetensors: `0.99 s` warm page-cache load at `18.3 GB/s`, NVMe-bound cold) on greedy Python coding prompts (`max_new = 256`, except `B = 5` at `max_new = 64`):
 
-| Operating Point | Mode | Batch (`B`) | Draft (`K`) | Verify Budget (`T`) | Mean Acc / Verified (Eff) | Avg Round (Draft / Verify / Ctx) | Aggregate Throughput | Per-Stream Speed |
+| Operating Point | Mode | Users (`B`) | Draft (`K`) | Verify Budget (`T`) | Mean Acc / Verified (Eff) | Avg Round (Draft / Verify / Ctx) | Aggregate Throughput | Per-User Speed |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| Single-Stream Prose (`bench`, 1K) | Fixed-K | 1 | 16 | 16 | 1.72 / 16.0 (11%) | 15.67 ms (2.15 / 13.37 / 0.15) | **109.7 tok/s** | **109.7 tok/s** |
-| Single-Stream Reasoning (`bench`, 1K) | Fixed-K | 1 | 16 | 16 | 3.95 / 16.0 (25%) | 15.53 ms (2.14 / 13.24 / 0.15) | **254.3 tok/s** | **254.3 tok/s** |
-| Single-Stream Code (`bench`, 1K) | Fixed-K | 1 | 16 | 16 | 3.88 / 16.0 (24%) | — | **255.0 tok/s** | **255.0 tok/s** |
-| 4-Stream Tutorial (`tutorial_c4`) | DSpark | 4 | 16 | 48 | — | — | **619.4 tok/s** | **154.9 tok/s** |
-| 4-Stream Code (`bench`) | DSpark | 4 | 16 | 48 | 3.94 / 13.59 (29%) | 16.70 ms (2.58 / 13.96 / 0.16) | **652.7 tok/s** | **163.2 tok/s** |
+| 1-User Prose (`bench`, 1K) | Fixed-K | 1 | 16 | 16 | 1.72 / 16.0 (11%) | 15.67 ms (2.15 / 13.37 / 0.15) | **109.7 tok/s** | **109.7 tok/s** |
+| 1-User Reasoning (`bench`, 1K) | Fixed-K | 1 | 16 | 16 | 3.95 / 16.0 (25%) | 15.53 ms (2.14 / 13.24 / 0.15) | **254.3 tok/s** | **254.3 tok/s** |
+| 1-User Code (`bench`, 1K) | Fixed-K | 1 | 16 | 16 | 3.88 / 16.0 (24%) | — | **255.0 tok/s** | **255.0 tok/s** |
+| 4-User Tutorial (`tutorial_c4`) | DSpark | 4 | 16 | 48 | — | — | **619.4 tok/s** | **154.9 tok/s** |
+| 4-User Code (`bench`) | DSpark | 4 | 16 | 48 | 3.94 / 13.59 (29%) | 16.70 ms (2.58 / 13.96 / 0.16) | **652.7 tok/s** | **163.2 tok/s** |
 | Small Batch (`bench`) | Fixed-K | 5 | 6 | 30 | 4.04 / 6.00 (67%) | 14.88 ms (2.11 / 12.61 / 0.16) | **1,176.3 tok/s** | **235.3 tok/s** |
 | Interactive (`bench`) | DSpark | 8 | 16 | 64 | 5.06 / 9.78 (52%) | 17.58 ms | **1,819.3 tok/s** | **227.4 tok/s** |
 | Balanced (`bench`) | DSpark | 16 | 16 | 128 | 4.99 / 10.42 (48%) | 20.60 ms | **2,684.7 tok/s** | **167.8 tok/s** |
@@ -64,7 +64,7 @@ Measured against live `muse-glimmer-5090 serve` (greedy decoding, `reasoning_eff
 
 ### Key Takeaways
 
-- **Interactive vs. Batch Scaling**: Up to `B = 8`, per-stream speed stays virtually flat (`227–241 tok/s/stream`), delivering **1,819 tok/s** aggregate at full interactive latency. Scaling to `B = 80, K = 6, T = 256` multiplies total throughput to **6,377.8 tok/s** while sustaining **79.7 tok/s per stream**.
+- **Interactive vs. Batch Scaling**: Up to `B = 8`, per-user speed stays virtually flat (`227–255 tok/s per user`), delivering **1,819 tok/s** aggregate at full interactive latency. Scaling to `B = 80, K = 6, T = 256` multiplies total throughput to **6,377.8 tok/s** while sustaining **79.7 tok/s per user**.
 - **Why DSpark `T = 256` Wins**: Rather than verifying all `80 × 6 = 480` draft tokens, DSpark packs only high-survival prefixes into a `256`-token NVFP4 GEMM budget — pushing verification efficiency from `22–52%` up to **85.4%** while keeping batched Context KV updates at **0.23 ms** inside a CUDA Graph.
 - **Prompt Sensitivity**: Speculative throughput scales linearly with mean accepted tokens per round (`MeanAcc`). Typical Python coding prompts average `3.3–5.1` accepted tokens/round; highly structured or boilerplate completions exceed **400 tok/s** at `B = 1` (~4.5× over non-speculative `B = 1` decoding).
 
@@ -123,7 +123,7 @@ DGX Spark's 128 GB unified memory leaves substantial headroom for larger `--cach
 
 ### 5. OpenAI-Compatible HTTP & SSE Server (`serve`)
 
-Starts a multi-user OpenAI-compatible server (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/health`, Prometheus `/metrics`) with chunked SSE streaming (`stream: true`), thinking levels (`"reasoning_effort": "none" | "low" | "medium" | "high" | "xhigh"` streamed via `reasoning_content`), native OpenAI tool / function calling (`tools`, `tool_calls`, `role: "tool"`), and live DSpark slot recycling across `B` concurrent streams (defaults to `B = 8, K = 16, T = 64` for interactive ~227 tok/s/stream; pass `-b 1 -k 16 -t 0` for single-stream queued mode):
+Starts a multi-user OpenAI-compatible server (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/health`, Prometheus `/metrics`) with chunked SSE streaming (`stream: true`), thinking levels (`"reasoning_effort": "none" | "low" | "medium" | "high" | "xhigh"` streamed via `reasoning_content`), native OpenAI tool / function calling (`tools`, `tool_calls`, `role: "tool"`), and live DSpark slot recycling across `B` concurrent users (defaults to `B = 8, K = 16, T = 64` for interactive ~227 tok/s per user; pass `-b 1 -k 16 -t 0` for single-user queued mode):
 
 ```bash
 ./target/release/muse-glimmer-5090 serve \
@@ -163,7 +163,7 @@ curl http://localhost:8000/metrics
 
 ### 7. Bayesian Optimization Sweep (`scripts/bo_sweep.py`)
 
-`scripts/bo_sweep.py` is a self-contained PEP 723 `uv` script that searches over ~400 valid `(B, K, T)` configurations using a Gaussian Process with Expected Improvement (`GP-EI`) driven by `bench --json`. After a short initial exploration set, it adaptively targets the highest-throughput regions on your prompts and prints both the global peak and the Pareto frontier across per-stream speed tiers (`>= 200 / 150 / 100 / 75 / 50 tok/s`):
+`scripts/bo_sweep.py` is a self-contained PEP 723 `uv` script that searches over ~400 valid `(B, K, T)` configurations using a Gaussian Process with Expected Improvement (`GP-EI`) driven by `bench --json`. After a short initial exploration set, it adaptively targets the highest-throughput regions on your prompts and prints both the global peak and the Pareto frontier across per-user speed tiers (`>= 200 / 150 / 100 / 75 / 50 tok/s`):
 
 ```bash
 uv run scripts/bo_sweep.py \
