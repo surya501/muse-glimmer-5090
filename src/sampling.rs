@@ -1,34 +1,11 @@
 //! Pure-Rust sampling configuration, validation, seeded PRNG, per-slot token history,
-//! and exact speculative rejection-sampling helpers.
+//! target BF16 logit-warping, and exact Leviathan-Chen speculative rejection sampling.
 //!
-//! # TODO(cuda): Target Logit-Warping & Sampling Kernel
-//!
-//! Non-greedy sampling, repetition/presence/frequency penalties, and `top_logprobs`
-//! require a fused CUDA kernel on the RTX 5090 (`sm_120a`) target verification logits:
-//!
-//! ```text
-//! TODO(cuda): muse_target_sample_logits_bf16
-//!   Inputs:
-//!     - buf_logits      : bf16[T_verify, VOCAB_SIZE]  (target LM-head output)
-//!     - draft_tokens    : i32[T_verify]               (speculative proposal token per verify slot)
-//!     - slot_map        : i32[T_verify]               (batch slot index per ragged verify token)
-//!     - sparse_history  : (i32, u32)[] + offsets      (per-slot TokenHistory::as_sparse_pairs())
-//!     - params          : SamplingParams[]            (per-slot temperature, top_p, top_k, min_p,
-//!                                                      repetition/presence/frequency penalties)
-//!     - rng_u           : f32[T_verify]               (uniform [0, 1) draws from SlotRng)
-//!   Pipeline per verify row t in 0..T_verify:
-//!     1. Apply repetition_penalty, presence_penalty, and frequency_penalty using sparse_history.
-//!     2. Divide logits by temperature (> 0.0) and compute stable softmax probabilities.
-//!     3. Filter distribution by min_p, top_k, and top_p (nucleus) and renormalize p_target.
-//!     4. Record p_target(draft_tokens[t]) for exact Leviathan/Chen rejection sampling against
-//!        q_draft recovered via step_proposal_probs(d_surv_probs).
-//!     5. Sample residual/bonus token from p_target (or norm(max(0, p_target - q_draft))) using rng_u[t].
-//!     6. Optionally emit top_logprobs (up to 20 (token_id, logprob) pairs) when requested.
-//!   Outputs:
-//!     - p_target_draft  : f32[T_verify]               (target probability of draft_tokens[t])
-//!     - sampled_tok     : i32[T_verify]               (sampled residual/bonus token)
-//!     - top_logprobs    : optional (i32, f32)[T_verify, top_k_lp]
-//! ```
+//! When all active slots use greedy decoding (`SamplingParams::is_greedy()`), the engine
+//! stays on the zero-overhead GPU argmax fast path (`d_verify_ids`) without copying logits
+//! to host memory. When any active slot requests non-greedy sampling (`temperature > 0`) or
+//! repetition/presence/frequency penalties, only that slot's verified BF16 logit rows are
+//! copied D2H and verified via exact Leviathan-Chen rejection sampling.
 
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -171,6 +148,13 @@ impl SamplingParams {
             && !self.logprobs
             && self.top_logprobs.is_none()
     }
+
+    /// Returns `true` when any token-history penalty is enabled.
+    pub fn has_penalties(&self) -> bool {
+        self.repetition_penalty != 1.0
+            || self.presence_penalty != 0.0
+            || self.frequency_penalty != 0.0
+    }
 }
 
 static DEFAULT_SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -185,14 +169,11 @@ fn default_entropy_seed() -> u64 {
 }
 
 /// Deterministic SplitMix64 per-slot PRNG for reproducible stochastic sampling.
-// Scaffolding wired for the upcoming TODO(cuda) target logit-sampling kernel.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct SlotRng {
     state: u64,
 }
 
-#[allow(dead_code)]
 impl SlotRng {
     pub fn new(seed: Option<u64>) -> Self {
         Self {
@@ -216,14 +197,11 @@ impl SlotRng {
 }
 
 /// Per-slot sparse token frequency table for repetition, presence, and frequency penalties.
-// Scaffolding wired for the upcoming TODO(cuda) target logit-sampling kernel.
-#[allow(dead_code)]
 #[derive(Debug, Default, Clone)]
 pub struct TokenHistory {
     counts: HashMap<i32, u32>,
 }
 
-#[allow(dead_code)]
 impl TokenHistory {
     pub fn new() -> Self {
         Self {
@@ -246,7 +224,16 @@ impl TokenHistory {
         self.counts.clear();
     }
 
-    /// Return `(token_id, count)` pairs sorted by `token_id` for deterministic GPU upload.
+    pub fn is_empty(&self) -> bool {
+        self.counts.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (i32, u32)> + '_ {
+        self.counts.iter().map(|(&k, &v)| (k, v))
+    }
+
+    /// Return `(token_id, count)` pairs sorted by `token_id` for deterministic inspection.
+    #[allow(dead_code)]
     pub fn as_sparse_pairs(&self) -> Vec<(i32, u32)> {
         let mut pairs: Vec<(i32, u32)> = self.counts.iter().map(|(&k, &v)| (k, v)).collect();
         pairs.sort_unstable_by_key(|&(tok, _)| tok);
@@ -254,19 +241,297 @@ impl TokenHistory {
     }
 }
 
+/// Convert an IEEE-754 bfloat16 bit pattern to `f32`.
+#[inline]
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+/// Convert an `f32` value to IEEE-754 bfloat16 bits (round-to-nearest-even).
+#[cfg(test)]
+#[inline]
+pub fn f32_to_bf16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let lsb = (bits >> 16) & 1;
+    let rounding_bias = 0x7fff + lsb;
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+/// Apply repetition, presence, and frequency penalties in-place to `logits` using sparse `history`.
+pub fn apply_penalties(logits: &mut [f32], params: &SamplingParams, history: &TokenHistory) {
+    if !params.has_penalties() || history.is_empty() {
+        return;
+    }
+    let rep = params.repetition_penalty;
+    let pres = params.presence_penalty;
+    let freq = params.frequency_penalty;
+    let vocab = logits.len();
+    for (tok_id, count) in history.iter() {
+        if tok_id < 0 || count == 0 {
+            continue;
+        }
+        let idx = tok_id as usize;
+        if idx >= vocab {
+            continue;
+        }
+        let l = &mut logits[idx];
+        if !l.is_finite() {
+            continue;
+        }
+        if rep != 1.0 {
+            if *l > 0.0 {
+                *l /= rep;
+            } else {
+                *l *= rep;
+            }
+        }
+        if pres != 0.0 {
+            *l -= pres;
+        }
+        if freq != 0.0 {
+            *l -= freq * (count as f32);
+        }
+    }
+}
+
+/// Transform raw (already-penalized) `logits` in-place into a normalized target probability
+/// distribution according to `temperature`, `top_k`, `min_p`, and `top_p`.
+pub fn logits_to_target_probs_in_place(buf: &mut [f32], params: &SamplingParams) {
+    if buf.is_empty() {
+        return;
+    }
+
+    // Temperature == 0.0 (e.g. greedy with penalties): point mass at argmax.
+    if params.temperature == 0.0 {
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (idx, &v) in buf.iter().enumerate() {
+            if v.is_finite() && v > best_val {
+                best_val = v;
+                best_idx = idx;
+            }
+        }
+        buf.fill(0.0);
+        buf[best_idx] = 1.0;
+        return;
+    }
+
+    let inv_temp = 1.0f32 / params.temperature;
+    let mut max_val = f32::NEG_INFINITY;
+    for v in buf.iter_mut() {
+        if v.is_finite() {
+            let scaled = *v * inv_temp;
+            *v = scaled;
+            if scaled > max_val {
+                max_val = scaled;
+            }
+        } else {
+            *v = f32::NEG_INFINITY;
+        }
+    }
+    if !max_val.is_finite() {
+        buf.fill(0.0);
+        buf[0] = 1.0;
+        return;
+    }
+
+    let mut sum = 0.0f64;
+    for v in buf.iter_mut() {
+        if v.is_finite() {
+            let e = (*v - max_val).exp();
+            *v = e;
+            sum += e as f64;
+        } else {
+            *v = 0.0;
+        }
+    }
+    if sum <= 0.0 || !sum.is_finite() {
+        buf.fill(0.0);
+        buf[0] = 1.0;
+        return;
+    }
+    let inv_sum = (1.0 / sum) as f32;
+    for p in buf.iter_mut() {
+        *p *= inv_sum;
+    }
+
+    let needs_filter =
+        (params.top_k > 0 && params.top_k < buf.len()) || params.min_p > 0.0 || params.top_p < 1.0;
+    if !needs_filter {
+        return;
+    }
+
+    let mut candidates: Vec<(usize, f32)> = buf
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| if p > 0.0 { Some((i, p)) } else { None })
+        .collect();
+    if candidates.is_empty() {
+        buf.fill(0.0);
+        buf[0] = 1.0;
+        return;
+    }
+
+    // 1. top_k filtering (O(V) selection).
+    if params.top_k > 0 && params.top_k < candidates.len() {
+        let k = params.top_k;
+        candidates
+            .select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        candidates.truncate(k);
+    }
+
+    // 2. min_p filtering relative to the top surviving probability.
+    if params.min_p > 0.0 {
+        let mut best = candidates[0];
+        for &c in &candidates[1..] {
+            if c.1 > best.1 || (c.1 == best.1 && c.0 < best.0) {
+                best = c;
+            }
+        }
+        let thresh = params.min_p * best.1;
+        candidates.retain(|&(_, p)| p >= thresh);
+        if candidates.is_empty() {
+            candidates.push(best);
+        }
+    }
+
+    // 3. top_p (nucleus) filtering on normalized surviving mass.
+    if params.top_p < 1.0 {
+        candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let total: f64 = candidates.iter().map(|&(_, p)| p as f64).sum();
+        let cutoff_mass = (params.top_p as f64) * total;
+        let mut cum = 0.0f64;
+        let mut keep = 1usize;
+        for (i, &(_, p)) in candidates.iter().enumerate() {
+            cum += p as f64;
+            keep = i + 1;
+            if cum >= cutoff_mass {
+                break;
+            }
+        }
+        candidates.truncate(keep);
+    }
+
+    // 4. Renormalize and write back to `buf`.
+    buf.fill(0.0);
+    let final_sum: f64 = candidates.iter().map(|&(_, p)| p as f64).sum();
+    if final_sum <= 0.0 || !final_sum.is_finite() {
+        buf[candidates[0].0] = 1.0;
+        return;
+    }
+    let inv_final = 1.0 / final_sum;
+    for &(idx, p) in &candidates {
+        buf[idx] = ((p as f64) * inv_final) as f32;
+    }
+}
+
+/// Convert a single BF16 logit row to a normalized target probability distribution in `probs_out`.
+pub fn compute_target_probs_bf16(
+    logits_bf16: &[u16],
+    params: &SamplingParams,
+    history: &TokenHistory,
+    probs_out: &mut Vec<f32>,
+) {
+    probs_out.clear();
+    probs_out.reserve(logits_bf16.len());
+    probs_out.extend(logits_bf16.iter().map(|&bits| bf16_to_f32(bits)));
+    apply_penalties(probs_out, params, history);
+    logits_to_target_probs_in_place(probs_out, params);
+}
+
+/// Sample a token ID from a normalized probability distribution `probs` using `u in [0.0, 1.0)`.
+pub fn sample_categorical(probs: &[f32], u: f32) -> i32 {
+    if probs.is_empty() {
+        return 0;
+    }
+    let target = (u.clamp(0.0, 1.0 - f32::EPSILON)) as f64;
+    let mut cum = 0.0f64;
+    let mut last_nonzero = 0usize;
+    for (idx, &p) in probs.iter().enumerate() {
+        if p > 0.0 {
+            last_nonzero = idx;
+            cum += p as f64;
+            if target < cum {
+                return idx as i32;
+            }
+        }
+    }
+    last_nonzero as i32
+}
+
+/// Sample a corrected token from the exact Leviathan-Chen residual distribution
+/// `norm(max(0, p_target(x) - 1[x == rejected_tok])) = p_target(x) / (1 - p_target(rejected_tok))`
+/// for `x != rejected_tok`.
+pub fn sample_residual_one_hot(probs: &[f32], rejected_tok: i32, u: f32) -> i32 {
+    if probs.is_empty() {
+        return rejected_tok;
+    }
+    let rej = if rejected_tok >= 0 {
+        Some(rejected_tok as usize)
+    } else {
+        None
+    };
+    let mut rem_sum = 0.0f64;
+    for (idx, &p) in probs.iter().enumerate() {
+        if Some(idx) != rej && p > 0.0 {
+            rem_sum += p as f64;
+        }
+    }
+    if rem_sum <= 0.0 {
+        return rejected_tok;
+    }
+    let target = (u.clamp(0.0, 1.0 - f32::EPSILON)) as f64 * rem_sum;
+    let mut cum = 0.0f64;
+    let mut last_nonzero = rej.unwrap_or(0);
+    for (idx, &p) in probs.iter().enumerate() {
+        if Some(idx) != rej && p > 0.0 {
+            last_nonzero = idx;
+            cum += p as f64;
+            if target < cum {
+                return idx as i32;
+            }
+        }
+    }
+    last_nonzero as i32
+}
+
+/// Exact Leviathan-Chen speculative verification step for a deterministic (one-hot)
+/// draft proposal `draft_tok` against target distribution `p_target`.
+///
+/// Since the draft model proposes a single deterministic candidate `d` (`q(d) = 1`, `q(x != d) = 0`),
+/// accepting `d` with probability `min(1, p(d)/1) = p(d)` and on rejection sampling from
+/// `r(x) = p(x) / (1 - p(d))` for `x != d` preserves the exact marginal target distribution `p(x)`.
+///
+/// Returns `Ok(())` if `draft_tok` is accepted, or `Err(corrected_tok)` if rejected.
+pub fn speculative_verify_one_hot(
+    p_target: &[f32],
+    draft_tok: i32,
+    rng: &mut SlotRng,
+) -> Result<(), i32> {
+    let p_draft = if draft_tok >= 0 && (draft_tok as usize) < p_target.len() {
+        p_target[draft_tok as usize]
+    } else {
+        0.0
+    };
+    let u_accept = rng.next_f32();
+    if speculative_accept(p_draft, 1.0, u_accept) {
+        Ok(())
+    } else {
+        let u_res = rng.next_f32();
+        Err(sample_residual_one_hot(p_target, draft_tok, u_res))
+    }
+}
+
 /// Exact Leviathan/Chen speculative rejection test.
 ///
 /// Accepts the draft token with probability `min(1.0, p_target / max(q_draft, 1e-12))`
 /// given a uniform draw `u` in `[0.0, 1.0)`.
-// Scaffolding wired for the upcoming TODO(cuda) target logit-sampling kernel.
-#[allow(dead_code)]
 pub fn speculative_accept(p_target: f32, q_draft: f32, u: f32) -> bool {
     u < (p_target / q_draft.max(1e-12)).min(1.0)
 }
 
 /// Recover per-step draft proposal probabilities `q_draft[j] = surv[j] / surv[j - 1]`
 /// from DSpark's cumulative survival probabilities (`d_surv_probs`).
-// Scaffolding wired for the upcoming TODO(cuda) target logit-sampling kernel.
 #[allow(dead_code)]
 pub fn step_proposal_probs(cum_surv: &[f32]) -> Vec<f32> {
     let mut out = Vec::with_capacity(cum_surv.len());
@@ -473,5 +738,195 @@ mod tests {
         assert!((tail[0] - 0.5).abs() < 1e-6);
         assert_eq!(tail[1], 0.0);
         assert_eq!(tail[2], 0.0);
+    }
+
+    #[test]
+    fn bf16_roundtrip_and_greedy_temperature_zero() {
+        let raw = [0.5f32, 3.25, -1.5, 2.0];
+        let bf16: Vec<u16> = raw.iter().map(|&v| f32_to_bf16(v)).collect();
+        for (&r, &b) in raw.iter().zip(bf16.iter()) {
+            assert!((bf16_to_f32(b) - r).abs() < 1e-2);
+        }
+
+        let params = SamplingParams::default();
+        assert!(params.is_greedy());
+        let mut probs = Vec::new();
+        compute_target_probs_bf16(&bf16, &params, &TokenHistory::new(), &mut probs);
+        assert_eq!(probs, vec![0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(sample_categorical(&probs, 0.0), 1);
+        assert_eq!(sample_categorical(&probs, 0.9999), 1);
+    }
+
+    #[test]
+    fn seeded_sampling_is_deterministic_and_distinct_seeds_diverge() {
+        let logits_bf16: Vec<u16> = [1.0f32, 1.2, 0.9, 1.1, 0.8, 1.05]
+            .iter()
+            .map(|&v| f32_to_bf16(v))
+            .collect();
+        let params_a = SamplingParams {
+            temperature: 0.9,
+            seed: Some(2026),
+            ..SamplingParams::default()
+        };
+        let params_b = SamplingParams {
+            temperature: 0.9,
+            seed: Some(9999),
+            ..SamplingParams::default()
+        };
+        let mut probs = Vec::new();
+        compute_target_probs_bf16(&logits_bf16, &params_a, &TokenHistory::new(), &mut probs);
+
+        let mut rng_a1 = SlotRng::new(params_a.seed);
+        let mut rng_a2 = SlotRng::new(params_a.seed);
+        let mut rng_b = SlotRng::new(params_b.seed);
+
+        let seq_a1: Vec<i32> = (0..64)
+            .map(|_| sample_categorical(&probs, rng_a1.next_f32()))
+            .collect();
+        let seq_a2: Vec<i32> = (0..64)
+            .map(|_| sample_categorical(&probs, rng_a2.next_f32()))
+            .collect();
+        let seq_b: Vec<i32> = (0..64)
+            .map(|_| sample_categorical(&probs, rng_b.next_f32()))
+            .collect();
+
+        assert_eq!(seq_a1, seq_a2);
+        assert_ne!(seq_a1, seq_b);
+    }
+
+    #[test]
+    fn top_k_top_p_and_min_p_zero_out_excluded_tokens() {
+        // Softmax at T=1.0 for [4.0, 3.0, 2.0, 1.0, 0.0]:
+        // exp([0, -1, -2, -3, -4]) ~= [1.0, 0.3679, 0.1353, 0.0498, 0.0183]
+        // normalized ~= [0.6364, 0.2341, 0.0861, 0.0317, 0.0117]
+        let logits_bf16: Vec<u16> = [4.0f32, 3.0, 2.0, 1.0, 0.0]
+            .iter()
+            .map(|&v| f32_to_bf16(v))
+            .collect();
+        let history = TokenHistory::new();
+
+        // top_k = 2 keeps only indices 0 and 1.
+        let p_topk = SamplingParams {
+            temperature: 1.0,
+            top_k: 2,
+            ..SamplingParams::default()
+        };
+        let mut probs = Vec::new();
+        compute_target_probs_bf16(&logits_bf16, &p_topk, &history, &mut probs);
+        assert!(probs[0] > 0.0 && probs[1] > 0.0);
+        assert_eq!(probs[2], 0.0);
+        assert_eq!(probs[3], 0.0);
+        assert_eq!(probs[4], 0.0);
+        let sum: f32 = probs.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+
+        // top_p = 0.85 keeps indices 0 (0.636) and 1 (cum 0.871 >= 0.85), zeroes 2..5.
+        let p_topp = SamplingParams {
+            temperature: 1.0,
+            top_p: 0.85,
+            ..SamplingParams::default()
+        };
+        compute_target_probs_bf16(&logits_bf16, &p_topp, &history, &mut probs);
+        assert!(probs[0] > 0.0 && probs[1] > 0.0);
+        assert_eq!(probs[2], 0.0);
+        assert_eq!(probs[3], 0.0);
+        assert_eq!(probs[4], 0.0);
+        let sum: f32 = probs.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+
+        // min_p = 0.20 => threshold = 0.20 * 0.6364 = 0.1273; keeps 0 (0.636) and 1 (0.234),
+        // excludes 2 (0.086), 3 (0.032), 4 (0.012).
+        let p_minp = SamplingParams {
+            temperature: 1.0,
+            min_p: 0.20,
+            ..SamplingParams::default()
+        };
+        compute_target_probs_bf16(&logits_bf16, &p_minp, &history, &mut probs);
+        assert!(probs[0] > 0.0 && probs[1] > 0.0);
+        assert_eq!(probs[2], 0.0);
+        assert_eq!(probs[3], 0.0);
+        assert_eq!(probs[4], 0.0);
+        let sum: f32 = probs.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn penalties_lower_probabilities_of_seen_tokens() {
+        let logits_bf16: Vec<u16> = [2.0f32, 2.0, -1.0, -1.0]
+            .iter()
+            .map(|&v| f32_to_bf16(v))
+            .collect();
+        let mut history = TokenHistory::new();
+        history.record_slice(&[0, 0, 0, 2]); // tok 0 seen 3x, tok 2 seen 1x; toks 1 & 3 unseen
+
+        // 1. repetition_penalty > 1.0 shrinks positive logit (tok 0) and deepens negative logit (tok 2).
+        let p_rep = SamplingParams {
+            temperature: 1.0,
+            repetition_penalty: 1.5,
+            ..SamplingParams::default()
+        };
+        let mut probs = Vec::new();
+        compute_target_probs_bf16(&logits_bf16, &p_rep, &history, &mut probs);
+        assert!(
+            probs[0] < probs[1],
+            "p[0]={} should be < p[1]={}",
+            probs[0],
+            probs[1]
+        );
+        assert!(
+            probs[2] < probs[3],
+            "p[2]={} should be < p[3]={}",
+            probs[2],
+            probs[3]
+        );
+
+        // 2. presence_penalty lowers seen tokens (0 and 2) equally regardless of count.
+        let p_pres = SamplingParams {
+            temperature: 1.0,
+            presence_penalty: 1.0,
+            ..SamplingParams::default()
+        };
+        compute_target_probs_bf16(&logits_bf16, &p_pres, &history, &mut probs);
+        assert!(probs[0] < probs[1]);
+        assert!(probs[2] < probs[3]);
+
+        // 3. frequency_penalty lowers higher-count token 0 more strongly than 1x token 2.
+        let mut logits_eq = [2.0f32, 2.0, 2.0, 2.0];
+        let p_freq = SamplingParams {
+            temperature: 1.0,
+            frequency_penalty: 0.5,
+            ..SamplingParams::default()
+        };
+        apply_penalties(&mut logits_eq, &p_freq, &history);
+        assert!((logits_eq[0] - 0.5).abs() < 1e-6); // 2.0 - 0.5 * 3
+        assert!((logits_eq[2] - 1.5).abs() < 1e-6); // 2.0 - 0.5 * 1
+        assert!((logits_eq[1] - 2.0).abs() < 1e-6); // unseen
+    }
+
+    #[test]
+    fn speculative_verify_one_hot_preserves_exact_marginal_target_distribution() {
+        let target_probs = [0.05f32, 0.15, 0.45, 0.25, 0.10];
+        let draws = 20_000usize;
+
+        // Test across multiple draft proposals (rare token 0, medium token 1, dominant token 2).
+        for &draft_tok in &[0i32, 1, 2, 4] {
+            let mut rng = SlotRng::new(Some(0xA11CE_0000 + draft_tok as u64));
+            let mut counts = [0usize; 5];
+            for _ in 0..draws {
+                let emitted = match speculative_verify_one_hot(&target_probs, draft_tok, &mut rng) {
+                    Ok(()) => draft_tok,
+                    Err(corrected) => corrected,
+                };
+                counts[emitted as usize] += 1;
+            }
+            for (tok, &expected_p) in target_probs.iter().enumerate() {
+                let empirical_p = counts[tok] as f32 / draws as f32;
+                let err = (empirical_p - expected_p).abs();
+                assert!(
+                    err < 0.015,
+                    "draft_tok={draft_tok}, tok={tok}: empirical={empirical_p:.4}, expected={expected_p:.4}, err={err:.4}"
+                );
+            }
+        }
     }
 }

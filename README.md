@@ -184,15 +184,31 @@ export LD_LIBRARY_PATH=/usr/local/cuda/lib64:$LD_LIBRARY_PATH
 
 ## Roadmap
 
-This repo focuses on raw Blackwell CUDA kernel performance for a single model rather than a full serving stack — the Rust host engine is intentionally bare-minimum right now, and **pull requests are very welcome!**
+This repo focuses on raw Blackwell CUDA kernel performance for a single model — **pull requests are very welcome!**
 
-- [x] **OpenAI-Compatible HTTP Server & SSE Streaming**: `/v1/models`, `/v1/chat/completions`, `/v1/completions`, CORS, and chunked SSE streaming (`muse-glimmer-5090 serve`).
-- [x] **Live Multi-User Slot Recycling**: Fixed-`B` DSpark slot recycling admits incoming HTTP requests into free slots between decode rounds and releases slots on EOS, stop strings, or client disconnect.
-- [ ] **Chunked Prefill & Dynamic Batch Sizing**: Interleave chunked prefills so long prompts do not pause active decodes, and dynamically scale across multi-shape CUDA Graph buckets (`B ∈ {1, 2, 4, 8, 16, 32, 64, 80}`).
-- [ ] **Paged KV Cache & Prefix Caching (RadixAttention)**: Replace fixed per-stream KV buffers (`--cache-cap`) with a paged KV block allocator and prefix-tree KV reuse across requests sharing system prompts or multi-turn context.
-- [ ] **Full Sampling Controls**: Pure-Rust OpenAI parameter parsing, validation, seeded PRNG, per-slot token history, and exact rejection-sampling scaffolding are implemented in [`src/sampling.rs`](src/sampling.rs) (non-greedy requests return `501 Not Implemented` rather than silently ignoring controls); only the GPU target logit-warping/sampling CUDA kernel remains as TODO.
-- [ ] **Structured Outputs & Tool Calling**: Native OpenAI tool / function calling (`<atem:function_calls>` → `tool_calls`, `role: "tool"` round-tripping, streaming `delta.tool_calls`) is implemented in [`src/tools.rs`](src/tools.rs); grammar / JSON-Schema / CFG-constrained structured outputs remain as TODO.
-- [x] **Prometheus Observability (`/metrics` & `/health`)**: Zero-dependency Prometheus text exposition for TTFT, decode round time, active/queued slots, token counts, and DSpark acceptance/verify efficiency.
+### 1. Engine & Hardware Kernels
+- [x] **Dual Embedded Blackwell PTX**: `sm_120a` (RTX 5090) and `sm_121a` (DGX Spark) embedded as compressed PTX (`~4.0 MB` static binary, zero `nvcc`).
+- [x] **Lossless BF16 FlashAttention-2 Prefill & SWA-2048 Ring KV**: `16,101 tok/s` at 2K, `14,522 tok/s` at 16K, and `256K` lossless BF16 context on 32 GB (`5.5×` less KV VRAM/token).
+- [x] **Hybrid Precision & Launch Optimization**: ModelOpt static `input_scale` on all 156 Target MLPs, lossless `W4A16_NVFP4` on `self_attn.o_proj`, exact `hidden_states[id+1]` 5-layer taps, 5 fused Draft kernels, L2 cache persistence, shape-keyed RAII CUDA Graphs, and disk-backed `cuBLASLt` plan cache.
+- [ ] **Physical DGX Spark (`sm_121a`) Hardware Benchmark**: Measure and tune end-to-end throughput on physical GB10 hardware.
+- [ ] **Multi-Vendor AMD ROCm Backend**: Introduce a thin `GpuBackend` trait (`dlopen("libamdhip64.so")` + embedded `.hsaco.xz`) targeting 32 GB+ AMD GPUs (`gfx1201`, `gfx942`, `gfx1151`).
+
+### 2. Decoding & Sampling
+- [x] **Greedy Speculative Decoding**: Fixed-K and DSpark confidence-gated ragged verification (`K=1 == K=16` bit-identical greedy equivalence).
+- [x] **Live Non-Greedy Sampling**: `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`, and `seed` via exact distribution-preserving Leviathan-Chen speculative rejection sampling (zero overhead on greedy `temperature == 0` fast path).
+- [ ] **GPU-Side Logit Warping & Sampling Kernel**: Move top-p/top-k/temperature sampling on-device to eliminate D2H logit copies for high-concurrency non-greedy batches.
+- [ ] **Grammar-Constrained Decoding (CFG / JSON-Schema Logit Masking)**: Hard token-level logit masking during decode for guaranteed schema/regex adherence.
+
+### 3. Serving, Scheduling & Memory
+- [x] **OpenAI-Compatible HTTP/SSE Server & Observability**: `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/health`, Prometheus `/metrics`, live multi-user DSpark slot recycling, cancellation guards, and `X-Muse-Timings`.
+- [ ] **Chunked Prefill**: Interleave long prompt prefills with active decodes so long prompts do not stall in-flight users.
+- [ ] **Multi-Bucket Active-User CUDA Graphs**: Automatically dispatch smaller `B=1/2/4` graphs when fewer users are active inside a high-concurrency server instead of padding empty slots in a fixed-`B` graph.
+- [ ] **Paged KV Cache & Prefix Caching (RadixAttention)**: Replace fixed per-user KV buffers with a paged KV allocator and prefix-tree reuse across shared system prompts and multi-turn chats.
+
+### 4. Chat, Tooling & Multimodal
+- [x] **Meta `chat_template.jinja` Parity**: Thinking levels (`reasoning_effort`), `reasoning_content` replay, `<|eom|>`, and `response_format` `json_schema` prompt formatting.
+- [x] **Native OpenAI Tool / Function Calling**: `tools`, `tool_calls`, `role: "tool"` round-tripping, parallel calls, streaming `delta.tool_calls`, and schema coercion.
+- [ ] **Vision Encoder (`vision_tower` + `vision_adapter`)**: Support multimodal image inputs.
 
 ## License
 

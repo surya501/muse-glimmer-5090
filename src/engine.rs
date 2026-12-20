@@ -1,6 +1,10 @@
 use crate::cublas_lt::CublasLtNvfp4Engine;
 use crate::cuda_ffi::*;
 use crate::kernels::PtxKernels;
+use crate::sampling::{
+    compute_target_probs_bf16, sample_categorical, speculative_verify_one_hot, SamplingParams,
+    SlotRng, TokenHistory,
+};
 use crate::weights::*;
 use anyhow::{bail, Result};
 use serde::Serialize;
@@ -524,6 +528,9 @@ struct EngineInner {
     anchor_ids: Vec<i32>,
     generated: Vec<Vec<i32>>,
     done: Vec<bool>,
+    slot_sampling: Vec<SamplingParams>,
+    slot_rng: Vec<SlotRng>,
+    slot_history: Vec<TokenHistory>,
 }
 
 impl Drop for EngineInner {
@@ -1071,6 +1078,9 @@ impl Engine<Init> {
                 anchor_ids: vec![0; b],
                 generated: vec![Vec::new(); b],
                 done: vec![false; b],
+                slot_sampling: vec![SamplingParams::default(); b],
+                slot_rng: (0..b).map(|_| SlotRng::new(None)).collect(),
+                slot_history: vec![TokenHistory::new(); b],
             },
             _state: PhantomData,
         })
@@ -1258,6 +1268,7 @@ impl EngineInner {
         prompt: &[i32],
         eos_ids: &[i32],
         max_new_tokens: usize,
+        sampling: SamplingParams,
     ) -> Result<i32> {
         validate_prefill_bounds(b, self.b, prompt.len(), self.max_m, self.cache_cap)?;
         for &tok in prompt {
@@ -1516,30 +1527,73 @@ impl EngineInner {
         self.quant_act(self.buf_norm.as_ptr(), 1, D_MODEL)?;
         let lm_ptr = &self.weights.lm_head_w as *const Nvfp4Weight;
         self.linear(lm_ptr, self.buf_logits.as_mut_ptr(), 1, VOCAB_SIZE, D_MODEL)?;
-        self.kernels.launch_argmax(
-            stream,
-            1,
-            self.buf_logits.as_ptr(),
-            self.d_verify_ids.as_mut_ptr(),
-            VOCAB_SIZE as i32,
-        )?;
 
-        self.append_draft_ctx_req(b, 0, p, 0)?;
+        self.slot_sampling[b] = sampling;
+        self.slot_history[b].clear();
+        let tok0 = if self.slot_sampling[b].is_greedy() {
+            // Zero-overhead greedy fast path: GPU argmax -> 4-byte D2H copy.
+            self.kernels.launch_argmax(
+                stream,
+                1,
+                self.buf_logits.as_ptr(),
+                self.d_verify_ids.as_mut_ptr(),
+                VOCAB_SIZE as i32,
+            )?;
 
-        let mut tok0: i32 = 0;
-        cuda_check(
-            unsafe {
-                cudaMemcpyAsync(
-                    &mut tok0 as *mut i32 as *mut c_void,
-                    self.d_verify_ids.as_ptr(),
-                    4,
-                    CUDA_MEMCPY_DEVICE_TO_HOST,
-                    stream,
-                )
-            },
-            "prefill read tok0",
-        )?;
-        cuda_check(unsafe { cudaStreamSynchronize(stream) }, "prefill sync")?;
+            self.append_draft_ctx_req(b, 0, p, 0)?;
+
+            let mut tok0: i32 = 0;
+            cuda_check(
+                unsafe {
+                    cudaMemcpyAsync(
+                        &mut tok0 as *mut i32 as *mut c_void,
+                        self.d_verify_ids.as_ptr(),
+                        4,
+                        CUDA_MEMCPY_DEVICE_TO_HOST,
+                        stream,
+                    )
+                },
+                "prefill read tok0",
+            )?;
+            cuda_check(unsafe { cudaStreamSynchronize(stream) }, "prefill sync")?;
+            tok0
+        } else {
+            // Non-greedy / penalized path: copy row 0 BF16 logits D2H and sample on host.
+            self.slot_rng[b] = SlotRng::new(self.slot_sampling[b].seed);
+            if self.slot_sampling[b].has_penalties() {
+                self.slot_history[b].record_slice(prompt);
+            }
+
+            self.append_draft_ctx_req(b, 0, p, 0)?;
+
+            let mut h_logits_bf16 = vec![0u16; VOCAB_SIZE];
+            cuda_check(
+                unsafe {
+                    cudaMemcpyAsync(
+                        h_logits_bf16.as_mut_ptr() as *mut c_void,
+                        self.buf_logits.as_ptr(),
+                        VOCAB_SIZE * 2,
+                        CUDA_MEMCPY_DEVICE_TO_HOST,
+                        stream,
+                    )
+                },
+                "prefill read logits_bf16",
+            )?;
+            cuda_check(unsafe { cudaStreamSynchronize(stream) }, "prefill sync")?;
+
+            let mut probs = Vec::with_capacity(VOCAB_SIZE);
+            compute_target_probs_bf16(
+                &h_logits_bf16,
+                &self.slot_sampling[b],
+                &self.slot_history[b],
+                &mut probs,
+            );
+            let tok0 = sample_categorical(&probs, self.slot_rng[b].next_f32());
+            if max_new_tokens > 0 && self.slot_sampling[b].has_penalties() {
+                self.slot_history[b].record_token(tok0);
+            }
+            tok0
+        };
 
         self.generated[b].clear();
         self.anchor_ids[b] = tok0;
@@ -1557,6 +1611,9 @@ impl EngineInner {
                     self.use_dspark,
                 );
         }
+        if self.done[b] {
+            reset_slot_sampling_in(&mut self.slot_sampling, &mut self.slot_history, b);
+        }
         Ok(tok0)
     }
 }
@@ -1569,6 +1626,8 @@ impl Engine<Autotuned> {
             self.inner.cur_pos[b] = 1;
             self.inner.anchor_ids[b] = 0;
             self.inner.generated[b].clear();
+            self.inner.slot_sampling[b] = SamplingParams::default();
+            self.inner.slot_history[b].clear();
         }
         let prefilled = Engine::<Prefilled> {
             inner: self.inner,
@@ -1596,8 +1655,13 @@ impl Engine<Autotuned> {
         let mut pre_toks = 0usize;
         for (b, prompt) in prompts.iter().enumerate() {
             pre_toks += prompt.len();
-            self.inner
-                .prefill_slot(b, prompt, eos_ids, max_new_tokens)?;
+            self.inner.prefill_slot(
+                b,
+                prompt,
+                eos_ids,
+                max_new_tokens,
+                SamplingParams::default(),
+            )?;
         }
         self.inner.prefill_tokens = pre_toks;
         self.inner.prefill_ms = t_pre0.elapsed().as_secs_f64() * 1e3;
@@ -2966,10 +3030,16 @@ impl Engine<Ready> {
 
     pub fn mark_slot_done(&mut self, b: usize) {
         mark_slot_done_in(&mut self.inner.done, b);
+        reset_slot_sampling_in(
+            &mut self.inner.slot_sampling,
+            &mut self.inner.slot_history,
+            b,
+        );
     }
 
     pub fn abort_all_slots(&mut self) {
         abort_all_slots_in(&mut self.inner.done);
+        reset_all_slot_sampling_in(&mut self.inner.slot_sampling, &mut self.inner.slot_history);
     }
 
     pub fn new_serve_scratch(&self) -> ServeScratch {
@@ -2986,6 +3056,9 @@ impl Engine<Ready> {
             h_ctx_pos: vec![0i32; self.inner.t_verify],
             verify_len: vec![self.inner.k_blk; self.inner.b],
             rag_start: vec![0usize; self.inner.b],
+            // Lazily allocated only when at least one active slot uses non-greedy sampling.
+            h_verify_logits: Vec::new(),
+            h_probs_f32: Vec::new(),
         }
     }
 
@@ -2997,10 +3070,11 @@ impl Engine<Ready> {
         prompt: &[i32],
         eos_ids: &[i32],
         max_new_tokens: usize,
+        sampling: SamplingParams,
     ) -> Result<(Option<i32>, Option<&'static str>)> {
         let tok0 = self
             .inner
-            .prefill_slot(b, prompt, eos_ids, max_new_tokens)?;
+            .prefill_slot(b, prompt, eos_ids, max_new_tokens, sampling)?;
         if max_new_tokens == 0 {
             return Ok((None, Some("length")));
         }
@@ -3049,6 +3123,11 @@ impl Engine<Ready> {
                 )
             {
                 self.inner.done[b] = true;
+                reset_slot_sampling_in(
+                    &mut self.inner.slot_sampling,
+                    &mut self.inner.slot_history,
+                    b,
+                );
                 finished.push((b, "length"));
             }
             if !self.inner.done[b] {
@@ -3228,6 +3307,14 @@ impl Engine<Ready> {
                 )?;
             }
             self.inner.launch_verify()?;
+            let any_non_greedy = (0..b_count)
+                .any(|b| !self.inner.done[b] && !self.inner.slot_sampling[b].is_greedy());
+            if any_non_greedy {
+                let needed = t_verify * VOCAB_SIZE;
+                if scratch.h_verify_logits.len() < needed {
+                    scratch.h_verify_logits.resize(needed, 0);
+                }
+            }
             unsafe {
                 cuda_check(
                     cudaMemcpyAsync(
@@ -3239,6 +3326,29 @@ impl Engine<Ready> {
                     ),
                     "serve copy verify_ids",
                 )?;
+                if any_non_greedy {
+                    for b in 0..b_count {
+                        if self.inner.done[b] || self.inner.slot_sampling[b].is_greedy() {
+                            continue;
+                        }
+                        let v_base = scratch.rag_start[b];
+                        let rows = scratch.verify_len[b].min(t_verify.saturating_sub(v_base));
+                        if rows == 0 {
+                            continue;
+                        }
+                        cuda_check(
+                            cudaMemcpyAsync(
+                                scratch.h_verify_logits[v_base * VOCAB_SIZE..].as_mut_ptr()
+                                    as *mut c_void,
+                                self.inner.buf_logits.byte_ptr(v_base * VOCAB_SIZE * 2),
+                                rows * VOCAB_SIZE * 2,
+                                CUDA_MEMCPY_DEVICE_TO_HOST,
+                                stream,
+                            ),
+                            "serve copy verify_logits",
+                        )?;
+                    }
+                }
                 cuda_check(cudaStreamSynchronize(stream), "serve sync verify")?;
             }
         } else {
@@ -3253,6 +3363,14 @@ impl Engine<Ready> {
                 )?;
             }
             self.inner.launch_verify()?;
+            let any_non_greedy = (0..b_count)
+                .any(|b| !self.inner.done[b] && !self.inner.slot_sampling[b].is_greedy());
+            if any_non_greedy {
+                let needed = t_verify * VOCAB_SIZE;
+                if scratch.h_verify_logits.len() < needed {
+                    scratch.h_verify_logits.resize(needed, 0);
+                }
+            }
             unsafe {
                 cuda_check(
                     cudaMemcpyAsync(
@@ -3274,6 +3392,29 @@ impl Engine<Ready> {
                     ),
                     "serve copy verify_ids",
                 )?;
+                if any_non_greedy {
+                    for b in 0..b_count {
+                        if self.inner.done[b] || self.inner.slot_sampling[b].is_greedy() {
+                            continue;
+                        }
+                        let v_base = b * k_blk;
+                        let rows = k_blk.min(t_verify.saturating_sub(v_base));
+                        if rows == 0 {
+                            continue;
+                        }
+                        cuda_check(
+                            cudaMemcpyAsync(
+                                scratch.h_verify_logits[v_base * VOCAB_SIZE..].as_mut_ptr()
+                                    as *mut c_void,
+                                self.inner.buf_logits.byte_ptr(v_base * VOCAB_SIZE * 2),
+                                rows * VOCAB_SIZE * 2,
+                                CUDA_MEMCPY_DEVICE_TO_HOST,
+                                stream,
+                            ),
+                            "serve copy verify_logits fixed",
+                        )?;
+                    }
+                }
                 cuda_check(cudaStreamSynchronize(stream), "serve sync verify fixed")?;
             }
             for b in 0..b_count {
@@ -3297,48 +3438,80 @@ impl Engine<Ready> {
             let d_base = b * k_blk;
             let v_base = scratch.rag_start[b];
             let vlen = scratch.verify_len[b];
-            let mut accepted = 1usize;
-            let mut next_anc = scratch.h_verify[v_base];
-            let mut hit_eos = false;
-            let mut client_stopped = false;
 
-            for i in 0..vlen.saturating_sub(1) {
-                if self.inner.generated[b].len() >= max_new_b {
-                    break;
-                }
-                if scratch.h_verify[v_base + i] == scratch.h_draft[d_base + i + 1] {
-                    let tok = scratch.h_draft[d_base + i + 1];
-                    self.inner.generated[b].push(tok);
-                    if !on_token(b, tok) {
-                        client_stopped = true;
+            let (accepted, next_anc, hit_eos, client_stopped) =
+                if self.inner.slot_sampling[b].is_greedy() {
+                    // Zero-overhead greedy fast path: compare against GPU argmax `h_verify`.
+                    let mut accepted = 1usize;
+                    let mut next_anc = scratch.h_verify[v_base];
+                    let mut hit_eos = false;
+                    let mut client_stopped = false;
+
+                    for i in 0..vlen.saturating_sub(1) {
+                        if self.inner.generated[b].len() >= max_new_b {
+                            break;
+                        }
+                        if scratch.h_verify[v_base + i] == scratch.h_draft[d_base + i + 1] {
+                            let tok = scratch.h_draft[d_base + i + 1];
+                            self.inner.generated[b].push(tok);
+                            if !on_token(b, tok) {
+                                client_stopped = true;
+                            }
+                            accepted += 1;
+                            if eos_ids.contains(&tok) {
+                                hit_eos = true;
+                                break;
+                            }
+                            if client_stopped {
+                                break;
+                            }
+                            if self.inner.generated[b].len() >= max_new_b {
+                                break;
+                            }
+                            next_anc = scratch.h_verify[v_base + i + 1];
+                        } else {
+                            next_anc = scratch.h_verify[v_base + i];
+                            break;
+                        }
                     }
-                    accepted += 1;
-                    if eos_ids.contains(&tok) {
-                        hit_eos = true;
-                        break;
+
+                    if !hit_eos && !client_stopped && self.inner.generated[b].len() < max_new_b {
+                        self.inner.generated[b].push(next_anc);
+                        if !on_token(b, next_anc) {
+                            client_stopped = true;
+                        }
+                        if eos_ids.contains(&next_anc) {
+                            hit_eos = true;
+                        }
                     }
-                    if client_stopped {
-                        break;
-                    }
-                    if self.inner.generated[b].len() >= max_new_b {
-                        break;
-                    }
-                    next_anc = scratch.h_verify[v_base + i + 1];
+                    (accepted, next_anc, hit_eos, client_stopped)
                 } else {
-                    next_anc = scratch.h_verify[v_base + i];
-                    break;
-                }
-            }
-
-            if !hit_eos && !client_stopped && self.inner.generated[b].len() < max_new_b {
-                self.inner.generated[b].push(next_anc);
-                if !on_token(b, next_anc) {
-                    client_stopped = true;
-                }
-                if eos_ids.contains(&next_anc) {
-                    hit_eos = true;
-                }
-            }
+                    // Exact Leviathan-Chen speculative rejection sampling on BF16 target logits.
+                    let rows = vlen.min(t_verify.saturating_sub(v_base));
+                    let slot_logits =
+                        &scratch.h_verify_logits[v_base * VOCAB_SIZE..(v_base + rows) * VOCAB_SIZE];
+                    let slot_draft = &scratch.h_draft[d_base..d_base + rows];
+                    let out = verify_slot_non_greedy(
+                        slot_logits,
+                        VOCAB_SIZE,
+                        slot_draft,
+                        &self.inner.slot_sampling[b],
+                        &mut self.inner.slot_rng[b],
+                        &mut self.inner.slot_history[b],
+                        &mut self.inner.generated[b],
+                        max_new_b,
+                        eos_ids,
+                        self.inner.anchor_ids[b],
+                        &mut scratch.h_probs_f32,
+                        |tok| on_token(b, tok),
+                    );
+                    (
+                        out.accepted,
+                        out.next_anchor,
+                        out.hit_eos,
+                        out.client_stopped,
+                    )
+                };
 
             validate_kv_write_range(
                 b,
@@ -3366,6 +3539,11 @@ impl Engine<Ready> {
                 );
             if hit_eos || client_stopped || hit_len {
                 self.inner.done[b] = true;
+                reset_slot_sampling_in(
+                    &mut self.inner.slot_sampling,
+                    &mut self.inner.slot_history,
+                    b,
+                );
                 let reason = if hit_eos || client_stopped {
                     "stop"
                 } else {
@@ -3433,6 +3611,137 @@ pub struct ServeScratch {
     h_ctx_pos: Vec<i32>,
     verify_len: Vec<usize>,
     rag_start: Vec<usize>,
+    h_verify_logits: Vec<u16>,
+    h_probs_f32: Vec<f32>,
+}
+
+struct NonGreedyVerifyOutcome {
+    accepted: usize,
+    next_anchor: i32,
+    hit_eos: bool,
+    client_stopped: bool,
+}
+
+/// Verify a single non-greedy slot's speculative draft tokens (`slot_draft[1..]`) against
+/// target BF16 logit rows (`slot_logits`, row-major `[vlen, vocab]`) using exact Leviathan-Chen
+/// rejection sampling with deterministic (one-hot) draft proposals.
+#[allow(clippy::too_many_arguments)]
+fn verify_slot_non_greedy<F>(
+    slot_logits_bf16: &[u16],
+    vocab: usize,
+    slot_draft: &[i32],
+    params: &SamplingParams,
+    rng: &mut SlotRng,
+    history: &mut TokenHistory,
+    generated: &mut Vec<i32>,
+    max_new: usize,
+    eos_ids: &[i32],
+    fallback_anchor: i32,
+    probs_scratch: &mut Vec<f32>,
+    mut on_token: F,
+) -> NonGreedyVerifyOutcome
+where
+    F: FnMut(i32) -> bool,
+{
+    let vlen = if vocab > 0 {
+        (slot_logits_bf16.len() / vocab).min(slot_draft.len())
+    } else {
+        0
+    };
+    let track_history = params.has_penalties();
+    let mut accepted = 1usize;
+    let mut next_anc: Option<i32> = None;
+    let mut hit_eos = false;
+    let mut client_stopped = false;
+
+    for i in 0..vlen.saturating_sub(1) {
+        if generated.len() >= max_new {
+            break;
+        }
+        let row = &slot_logits_bf16[i * vocab..(i + 1) * vocab];
+        compute_target_probs_bf16(row, params, history, probs_scratch);
+        let cand = slot_draft[i + 1];
+        match speculative_verify_one_hot(probs_scratch, cand, rng) {
+            Ok(()) => {
+                generated.push(cand);
+                if track_history {
+                    history.record_token(cand);
+                }
+                if !on_token(cand) {
+                    client_stopped = true;
+                }
+                accepted += 1;
+                if eos_ids.contains(&cand) {
+                    hit_eos = true;
+                    break;
+                }
+                if client_stopped {
+                    break;
+                }
+                if generated.len() >= max_new {
+                    break;
+                }
+            }
+            Err(corrected) => {
+                next_anc = Some(corrected);
+                break;
+            }
+        }
+    }
+
+    // If all draft proposals were accepted (or vlen == 1), sample the bonus token from row vlen-1.
+    if next_anc.is_none() && !hit_eos && !client_stopped && generated.len() < max_new && vlen > 0 {
+        let bonus_row = &slot_logits_bf16[(vlen - 1) * vocab..vlen * vocab];
+        compute_target_probs_bf16(bonus_row, params, history, probs_scratch);
+        next_anc = Some(sample_categorical(probs_scratch, rng.next_f32()));
+    }
+
+    if let Some(tok) = next_anc {
+        if !hit_eos && !client_stopped && generated.len() < max_new {
+            generated.push(tok);
+            if track_history {
+                history.record_token(tok);
+            }
+            if !on_token(tok) {
+                client_stopped = true;
+            }
+            if eos_ids.contains(&tok) {
+                hit_eos = true;
+            }
+        }
+    }
+
+    NonGreedyVerifyOutcome {
+        accepted,
+        next_anchor: next_anc.unwrap_or(fallback_anchor),
+        hit_eos,
+        client_stopped,
+    }
+}
+
+fn reset_slot_sampling_in(
+    slot_sampling: &mut [SamplingParams],
+    slot_history: &mut [TokenHistory],
+    b: usize,
+) {
+    if b < slot_sampling.len() {
+        slot_sampling[b] = SamplingParams::default();
+    }
+    if b < slot_history.len() {
+        slot_history[b].clear();
+    }
+}
+
+fn reset_all_slot_sampling_in(
+    slot_sampling: &mut [SamplingParams],
+    slot_history: &mut [TokenHistory],
+) {
+    for p in slot_sampling.iter_mut() {
+        *p = SamplingParams::default();
+    }
+    for h in slot_history.iter_mut() {
+        h.clear();
+    }
 }
 
 fn mark_slot_done_in(done: &mut [bool], b: usize) {
@@ -3677,5 +3986,165 @@ mod tests {
         assert_eq!(choose_w4a16_split_k(D_MODEL, Q_DIM), 4);
         assert_eq!(choose_w4a16_split_k(D_MODEL, NUM_CAPTURE * D_MODEL), 8);
         assert_eq!(choose_w4a16_split_k(2 * D_MLP, D_MODEL), 2);
+    }
+
+    fn bf16_row(vals: &[f32]) -> Vec<u16> {
+        vals.iter()
+            .map(|&v| {
+                let bits = v.to_bits();
+                let lsb = (bits >> 16) & 1;
+                (bits.wrapping_add(0x7fff + lsb) >> 16) as u16
+            })
+            .collect()
+    }
+
+    #[test]
+    fn verify_slot_non_greedy_is_deterministic_per_seed_and_tracks_penalties() {
+        let vocab = 5;
+        // 3 verify rows (2 draft proposals + 1 bonus row).
+        let mut logits = Vec::new();
+        logits.extend(bf16_row(&[1.5, 1.4, 1.3, 1.2, 1.1]));
+        logits.extend(bf16_row(&[1.2, 1.6, 1.1, 1.4, 1.0]));
+        logits.extend(bf16_row(&[1.0, 1.1, 1.7, 1.2, 1.3]));
+        let draft = [0i32, 1, 2];
+
+        let run_once = |seed: u64| {
+            let params = SamplingParams {
+                temperature: 0.85,
+                repetition_penalty: 1.25,
+                seed: Some(seed),
+                ..SamplingParams::default()
+            };
+            let mut rng = SlotRng::new(params.seed);
+            let mut history = TokenHistory::new();
+            history.record_slice(&[0, 3]);
+            let mut generated = vec![0i32];
+            let mut probs = Vec::new();
+            let mut emitted = Vec::new();
+            let out = verify_slot_non_greedy(
+                &logits,
+                vocab,
+                &draft,
+                &params,
+                &mut rng,
+                &mut history,
+                &mut generated,
+                16,
+                &[99],
+                0,
+                &mut probs,
+                |tok| {
+                    emitted.push(tok);
+                    true
+                },
+            );
+            (generated, emitted, out.accepted, out.next_anchor, history)
+        };
+
+        let (g1, e1, a1, n1, h1) = run_once(42);
+        let (g2, e2, a2, n2, _) = run_once(42);
+        assert_eq!(g1, g2);
+        assert_eq!(e1, e2);
+        assert_eq!(a1, a2);
+        assert_eq!(n1, n2);
+        // Every emitted token was recorded in TokenHistory.
+        assert!(!h1.is_empty());
+        assert_eq!(g1.len(), 1 + e1.len());
+
+        // Across a batch of seeds, non-greedy verification produces diverse outputs.
+        let distinct_first: std::collections::HashSet<i32> =
+            (1u64..=32).map(|s| run_once(s).1[0]).collect();
+        assert!(distinct_first.len() >= 2);
+    }
+
+    #[test]
+    fn verify_slot_non_greedy_preserves_exact_target_distribution() {
+        // Row 0 has target logits -> softmax probs; draft proposes token 0.
+        let vocab = 4;
+        let row0 = [0.0f32, 1.0, 2.0, 0.5];
+        let mut logits = Vec::new();
+        logits.extend(bf16_row(&row0));
+        logits.extend(bf16_row(&row0)); // bonus row
+        let draft = [0i32, 0];
+
+        let params = SamplingParams {
+            temperature: 1.0,
+            ..SamplingParams::default()
+        };
+        let mut expected_probs = Vec::new();
+        compute_target_probs_bf16(
+            &logits[..vocab],
+            &params,
+            &TokenHistory::new(),
+            &mut expected_probs,
+        );
+
+        let draws = 10_000usize;
+        let mut counts = [0usize; 4];
+        let mut rng = SlotRng::new(Some(0xBEEF_1234));
+        let mut history = TokenHistory::new();
+        let mut probs = Vec::new();
+
+        for _ in 0..draws {
+            let mut generated = Vec::new();
+            let mut first_tok = -1i32;
+            let _ = verify_slot_non_greedy(
+                &logits,
+                vocab,
+                &draft,
+                &params,
+                &mut rng,
+                &mut history,
+                &mut generated,
+                1, // emit exactly the first verified/corrected token
+                &[],
+                0,
+                &mut probs,
+                |tok| {
+                    if first_tok == -1 {
+                        first_tok = tok;
+                    }
+                    true
+                },
+            );
+            counts[first_tok as usize] += 1;
+        }
+
+        for (tok, &exp_p) in expected_probs.iter().enumerate() {
+            let emp_p = counts[tok] as f32 / draws as f32;
+            assert!(
+                (emp_p - exp_p).abs() < 0.015,
+                "tok={tok}: emp={emp_p:.4}, exp={exp_p:.4}"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_slot_sampling_clears_params_and_history_on_free_and_abort() {
+        let mut sampling = vec![
+            SamplingParams {
+                temperature: 0.7,
+                repetition_penalty: 1.2,
+                ..SamplingParams::default()
+            },
+            SamplingParams {
+                temperature: 1.1,
+                presence_penalty: 0.5,
+                ..SamplingParams::default()
+            },
+        ];
+        let mut history = vec![TokenHistory::new(), TokenHistory::new()];
+        history[0].record_slice(&[1, 2, 3]);
+        history[1].record_slice(&[4, 5]);
+
+        reset_slot_sampling_in(&mut sampling, &mut history, 0);
+        assert!(sampling[0].is_greedy());
+        assert!(history[0].is_empty());
+        assert!(!sampling[1].is_greedy());
+        assert!(!history[1].is_empty());
+
+        reset_all_slot_sampling_in(&mut sampling, &mut history);
+        assert!(sampling.iter().all(|p| p.is_greedy()));
+        assert!(history.iter().all(|h| h.is_empty()));
     }
 }

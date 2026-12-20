@@ -1,6 +1,6 @@
 use crate::config::load_token_config;
 use crate::engine::{Engine, EngineConfig, Init};
-use crate::sampling::SamplingRequest;
+use crate::sampling::{SamplingParams, SamplingRequest};
 use crate::tools::{
     esc, esc_header, format_assistant_tool_calls_turn, format_tool_output_turn,
     parse_function_calls, render_recipient_block, render_tool_system_block, resolve_tools,
@@ -30,7 +30,12 @@ struct RequestLimits {
 }
 
 impl RequestLimits {
-    fn new(cache_cap: usize, k_blk: usize, max_prompt_len: usize, default_max_tokens: usize) -> Self {
+    fn new(
+        cache_cap: usize,
+        k_blk: usize,
+        max_prompt_len: usize,
+        default_max_tokens: usize,
+    ) -> Self {
         Self {
             cache_cap,
             k_blk,
@@ -348,6 +353,7 @@ struct PendingRequest {
     stops: Vec<String>,
     parse_channels: bool,
     tools: Vec<ToolDefinition>,
+    sampling: SamplingParams,
     arrived_at: Instant,
     cancel: CancelToken,
     tx: mpsc::Sender<TokenEvent>,
@@ -434,7 +440,11 @@ impl ServerMetrics {
         let stream_rounds = self.decode_active_stream_rounds.load(Ordering::Relaxed);
         let acc = self.dspark_accepted_total.load(Ordering::Relaxed);
         let ver = self.dspark_verified_total.load(Ordering::Relaxed);
-        let eff = if ver > 0 { acc as f64 / ver as f64 } else { 0.0 };
+        let eff = if ver > 0 {
+            acc as f64 / ver as f64
+        } else {
+            0.0
+        };
         let mean_acc = if stream_rounds > 0 {
             acc as f64 / stream_rounds as f64
         } else {
@@ -717,7 +727,11 @@ impl ActiveSlot {
                     .enumerate()
                     .skip(self.emitted_tool_calls)
                 {
-                    if self.tx.send(TokenEvent::ToolCall { index: idx, call }).is_err() {
+                    if self
+                        .tx
+                        .send(TokenEvent::ToolCall { index: idx, call })
+                        .is_err()
+                    {
                         return false;
                     }
                     self.emitted_tool_calls = idx + 1;
@@ -877,6 +891,22 @@ fn validate_chat_messages(messages: &[ChatMessage]) -> std::result::Result<(), S
     Ok(())
 }
 
+/// Validate parsed `SamplingParams` for live serving endpoints.
+/// Returns `Err((400, msg))` on out-of-range/non-finite parameters and `Err((501, msg))`
+/// for unimplemented response-formatting fields (`logprobs` / `top_logprobs`).
+fn validate_serve_sampling(params: &SamplingParams) -> std::result::Result<(), (u16, String)> {
+    if let Err(msg) = params.validate() {
+        return Err((400, msg));
+    }
+    if params.logprobs || params.top_logprobs.is_some() {
+        return Err((
+            501,
+            "`logprobs` and `top_logprobs` response fields are not yet supported.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate tokenized prompt length against KV `cache_cap` and `k_blk`,
 /// and validate/clamp `max_tokens` to the remaining KV cache budget
 /// (`cache_cap - prompt_tokens`) so generation can never overflow GPU KV cache.
@@ -945,7 +975,10 @@ fn current_utc_date() -> String {
 
 fn request_wants_timings(headers: &[Header]) -> bool {
     headers.iter().any(|h| {
-        h.field.as_str().as_str().eq_ignore_ascii_case("x-muse-timings")
+        h.field
+            .as_str()
+            .as_str()
+            .eq_ignore_ascii_case("x-muse-timings")
             && h.value.as_str().trim() == "1"
     })
 }
@@ -965,8 +998,11 @@ fn cors_headers(content_type: &str) -> Vec<Header> {
         Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes()).unwrap(),
         Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
         Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"*"[..]).unwrap(),
-        Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"GET, POST, OPTIONS"[..])
-            .unwrap(),
+        Header::from_bytes(
+            &b"Access-Control-Allow-Methods"[..],
+            &b"GET, POST, OPTIONS"[..],
+        )
+        .unwrap(),
     ]
 }
 
@@ -983,8 +1019,11 @@ fn send_json_with_headers(
         .with_header(Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap())
         .with_header(Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"*"[..]).unwrap())
         .with_header(
-            Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"GET, POST, OPTIONS"[..])
-                .unwrap(),
+            Header::from_bytes(
+                &b"Access-Control-Allow-Methods"[..],
+                &b"GET, POST, OPTIONS"[..],
+            )
+            .unwrap(),
         );
     for header in extra_headers {
         resp = resp.with_header(header);
@@ -1158,15 +1197,12 @@ fn append_chat_messages(
     call_id_to_name: &HashMap<String, String>,
 ) -> std::result::Result<(), String> {
     for (idx, msg) in messages.iter().enumerate() {
-        let end_token = if messages
-            .get(idx + 1)
-            .map(|next| next.role.as_str())
-            == Some(msg.role.as_str())
-        {
-            "<|eom|>"
-        } else {
-            "<|eot|>"
-        };
+        let end_token =
+            if messages.get(idx + 1).map(|next| next.role.as_str()) == Some(msg.role.as_str()) {
+                "<|eom|>"
+            } else {
+                "<|eot|>"
+            };
         let raw_content = extract_text_content(&msg.content);
         let body = esc(&raw_content);
         match msg.role.as_str() {
@@ -1384,12 +1420,13 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
 
     // Dedicated GPU worker thread (CUDA context + captured graphs stay thread-local).
     thread::spawn(move || {
-        let init_res = (|| -> Result<(crate::engine::Engine<crate::engine::Ready>, (f64, f64, f64))> {
-            let engine = Engine::<Init>::new(cfg)?;
-            let summary = engine.vram_summary_gib();
-            let ready = engine.autotune()?.prepare_serve()?;
-            Ok((ready, summary))
-        })();
+        let init_res =
+            (|| -> Result<(crate::engine::Engine<crate::engine::Ready>, (f64, f64, f64))> {
+                let engine = Engine::<Init>::new(cfg)?;
+                let summary = engine.vram_summary_gib();
+                let ready = engine.autotune()?.prepare_serve()?;
+                Ok((ready, summary))
+            })();
 
         let mut engine = match init_res {
             Ok((eng, summary)) => {
@@ -1421,6 +1458,7 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
                 stops,
                 parse_channels,
                 tools,
+                sampling,
                 arrived_at,
                 cancel,
                 tx,
@@ -1435,7 +1473,7 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
 
             let prompt_tokens = prompt_ids.len();
             let prefill_start = Instant::now();
-            match engine.prefill_slot_for_serve(b, &prompt_ids, eos_ids, max_tokens) {
+            match engine.prefill_slot_for_serve(b, &prompt_ids, eos_ids, max_tokens, sampling) {
                 Ok((tok0_opt, finish_opt)) => {
                     let first_token_at = Instant::now();
                     metrics
@@ -1629,7 +1667,10 @@ pub fn run_server(opts: ServeOptions) -> Result<()> {
         .context("GPU worker exited during startup")??;
 
     let mode = if opts.dspark_budget > 0 {
-        format!("DSpark (B={}, K={}, T={})", opts.batch_size, opts.k_blk, opts.dspark_budget)
+        format!(
+            "DSpark (B={}, K={}, T={})",
+            opts.batch_size, opts.k_blk, opts.dspark_budget
+        )
     } else {
         format!("Fixed-K (B={}, K={})", opts.batch_size, opts.k_blk)
     };
@@ -1699,11 +1740,18 @@ fn handle_http_request(
 
     if method == Method::Options {
         let resp = Response::empty(StatusCode(204))
-            .with_header(Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap())
-            .with_header(Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"*"[..]).unwrap())
             .with_header(
-                Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"GET, POST, OPTIONS"[..])
-                    .unwrap(),
+                Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap(),
+            )
+            .with_header(
+                Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"*"[..]).unwrap(),
+            )
+            .with_header(
+                Header::from_bytes(
+                    &b"Access-Control-Allow-Methods"[..],
+                    &b"GET, POST, OPTIONS"[..],
+                )
+                .unwrap(),
             );
         let _ = req.respond(resp);
         return;
@@ -1768,7 +1816,10 @@ fn handle_http_request(
             send_error(
                 req,
                 413,
-                format!("Request body exceeds maximum allowed size of {} bytes", max_bytes),
+                format!(
+                    "Request body exceeds maximum allowed size of {} bytes",
+                    max_bytes
+                ),
             );
             return;
         }
@@ -1817,7 +1868,8 @@ fn handle_http_request(
                         return;
                     }
                 };
-                let resolved_tools = match resolve_tools(parsed.tools, parsed.tool_choice.as_ref()) {
+                let resolved_tools = match resolve_tools(parsed.tools, parsed.tool_choice.as_ref())
+                {
                     Ok(v) => v,
                     Err(msg) => {
                         metrics.requests_err.fetch_add(1, Ordering::Relaxed);
@@ -1829,7 +1881,10 @@ fn handle_http_request(
                     extract_response_format_json_schema(parsed.response_format.as_ref());
                 let req_max_tok = parsed.max_completion_tokens.or(parsed.max_tokens);
                 let stops = parsed.stop.map(|s| s.into_vec()).unwrap_or_default();
-                let inc_usage = parsed.stream_options.map(|o| o.include_usage).unwrap_or(false);
+                let inc_usage = parsed
+                    .stream_options
+                    .map(|o| o.include_usage)
+                    .unwrap_or(false);
                 let prompt = match format_chat_prompt(
                     &parsed.messages,
                     reasoning_strength,
@@ -1879,7 +1934,10 @@ fn handle_http_request(
                     return;
                 }
                 let stops = parsed.stop.map(|s| s.into_vec()).unwrap_or_default();
-                let inc_usage = parsed.stream_options.map(|o| o.include_usage).unwrap_or(false);
+                let inc_usage = parsed
+                    .stream_options
+                    .map(|o| o.include_usage)
+                    .unwrap_or(false);
                 (
                     parsed.model.unwrap_or_else(|| (*model_id).clone()),
                     parsed.prompt,
@@ -1901,18 +1959,9 @@ fn handle_http_request(
         }
     };
 
-    if let Err(msg) = sampling_params.validate() {
+    if let Err((status, msg)) = validate_serve_sampling(&sampling_params) {
         metrics.requests_err.fetch_add(1, Ordering::Relaxed);
-        send_error(req, 400, msg);
-        return;
-    }
-    if !sampling_params.is_greedy() {
-        metrics.requests_err.fetch_add(1, Ordering::Relaxed);
-        send_error(
-            req,
-            501,
-            "Non-greedy sampling (temperature > 0), repetition/presence/frequency penalties, and logprobs are pending the CUDA target logit-sampling kernel (TODO(cuda)). Omit sampling parameters or set temperature=0 to use greedy decoding.",
-        );
+        send_error(req, status, msg);
         return;
     }
 
@@ -1957,6 +2006,7 @@ fn handle_http_request(
             stops,
             parse_channels,
             tools,
+            sampling: sampling_params,
             arrived_at: Instant::now(),
             cancel: cancel_token.clone(),
             tx: tok_tx,
@@ -2128,7 +2178,8 @@ fn handle_http_request(
                                         "total_tokens": prompt_tokens + completion_tokens
                                     }
                                 });
-                                let _ = sse_tx.send(format!("data: {}\n\n", usage_chunk).into_bytes());
+                                let _ =
+                                    sse_tx.send(format!("data: {}\n\n", usage_chunk).into_bytes());
                             }
                             let _ = sse_tx.send(b"data: [DONE]\n\n".to_vec());
                             stream_finished_writer.store(true, Ordering::Release);
@@ -2362,7 +2413,9 @@ mod tests {
         ];
         let prompt =
             format_chat_prompt_with_date(&msgs, None, &sample_tools(), None, "2026-04-01").unwrap();
-        assert!(prompt.contains("<|start|>assistant to=get_weather<|message|><atem:function_calls>"));
+        assert!(
+            prompt.contains("<|start|>assistant to=get_weather<|message|><atem:function_calls>")
+        );
         assert!(prompt.contains("<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\n{\"temp_c\": 21}\n</tool_output><|eot|>"));
     }
 
@@ -2450,7 +2503,10 @@ mod tests {
             r#"{"messages":[{"role":"user","content":"hi"}],"reasoning":{"effort":"high"}}"#,
         )
         .unwrap();
-        assert_eq!(resolve_reasoning_strength(&ok_openrouter).unwrap(), Some(256));
+        assert_eq!(
+            resolve_reasoning_strength(&ok_openrouter).unwrap(),
+            Some(256)
+        );
 
         let ok_kwargs: ChatCompletionRequest = serde_json::from_str(
             r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"reasoning_effort":"xhigh","reasoning_strength":"xhigh"}}"#,
@@ -2462,7 +2518,10 @@ mod tests {
             r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"medium","reasoning":{"effort":"medium"},"chat_template_kwargs":{"reasoning_strength":32}}"#,
         )
         .unwrap();
-        assert_eq!(resolve_reasoning_strength(&ok_matching_all).unwrap(), Some(32));
+        assert_eq!(
+            resolve_reasoning_strength(&ok_matching_all).unwrap(),
+            Some(32)
+        );
 
         let conflict_or: ChatCompletionRequest = serde_json::from_str(
             r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"low","reasoning":{"effort":"high"}}"#,
@@ -2507,7 +2566,9 @@ mod tests {
             },
         ];
         let prompt = format_chat_prompt_with_date(&msgs, Some(8), &[], None, "2026-04-15").unwrap();
-        assert!(prompt.contains("<|start|>user<|message|>Part 1<|eom|><|start|>user<|message|>Part 2<|eot|>"));
+        assert!(prompt.contains(
+            "<|start|>user<|message|>Part 1<|eom|><|start|>user<|message|>Part 2<|eot|>"
+        ));
         assert!(prompt.contains("<|start|>developer<|message|>Mid-turn developer note<|eot|>"));
         assert!(prompt.contains(
             "<|start|>assistant to=self<|message|>Step by step thinking<|eom|><|start|>assistant to=user<|message|>Final answer<|eot|>"
@@ -2527,7 +2588,9 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert!(format_chat_prompt_with_date(&bad_tool_msgs, None, &[], None, "2026-04-15").is_err());
+        assert!(
+            format_chat_prompt_with_date(&bad_tool_msgs, None, &[], None, "2026-04-15").is_err()
+        );
     }
 
     #[test]
@@ -2596,7 +2659,10 @@ mod tests {
 
         // Declared Content-Length over limit rejects immediately.
         let err_cl = read_bounded_body(io::Cursor::new(b"short"), Some(1024), 16);
-        assert!(matches!(err_cl, Err(BodyReadError::TooLarge { max_bytes: 16 })));
+        assert!(matches!(
+            err_cl,
+            Err(BodyReadError::TooLarge { max_bytes: 16 })
+        ));
 
         // Chunked / missing Content-Length over limit rejects without reading unbounded bytes.
         let oversized = vec![b'a'; 64];
@@ -2967,8 +3033,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let prompt =
-            format_chat_prompt_with_date(&msgs, Some(8), &[], None, "2026-04-15").unwrap();
+        let prompt = format_chat_prompt_with_date(&msgs, Some(8), &[], None, "2026-04-15").unwrap();
         assert!(prompt.contains(
             "<|start|>assistant to=self<|message|>Internal thought only<|eot|><|start|>user<|message|>Next<|eot|>"
         ));
@@ -2978,5 +3043,82 @@ mod tests {
     fn request_limits_zero_max_prompt_len_uses_full_kv_budget() {
         let limits = RequestLimits::new(2048, 8, 0, 0);
         assert_eq!(limits.effective_max_prompt_tokens(), 2040);
+    }
+
+    #[test]
+    fn sampling_request_parses_and_validates_for_chat_and_completions() {
+        let chat: ChatCompletionRequest = serde_json::from_str(
+            r#"{
+                "messages": [{"role": "user", "content": "hi"}],
+                "temperature": 0.7,
+                "top_p": 0.9,
+                "top_k": 40,
+                "min_p": 0.05,
+                "repetition_penalty": 1.15,
+                "presence_penalty": 0.2,
+                "frequency_penalty": 0.3,
+                "seed": 123456
+            }"#,
+        )
+        .unwrap();
+        let params = chat.sampling.into_params();
+        assert!(validate_serve_sampling(&params).is_ok());
+        assert!(!params.is_greedy());
+        assert_eq!(params.temperature, 0.7);
+        assert_eq!(params.top_p, 0.9);
+        assert_eq!(params.top_k, 40);
+        assert_eq!(params.min_p, 0.05);
+        assert_eq!(params.repetition_penalty, 1.15);
+        assert_eq!(params.presence_penalty, 0.2);
+        assert_eq!(params.frequency_penalty, 0.3);
+        assert_eq!(params.seed, Some(123456));
+
+        let cmpl: CompletionRequest = serde_json::from_str(
+            r#"{
+                "prompt": "hello",
+                "temperature": 0.8,
+                "top_p": 0.95,
+                "top_k": 20,
+                "seed": 77
+            }"#,
+        )
+        .unwrap();
+        let cmpl_params = cmpl.sampling.into_params();
+        assert!(validate_serve_sampling(&cmpl_params).is_ok());
+        assert!(!cmpl_params.is_greedy());
+        assert_eq!(cmpl_params.seed, Some(77));
+
+        // Invalid values rejected with HTTP 400.
+        for body in [
+            r#"{"prompt":"hi","temperature":-0.1}"#,
+            r#"{"prompt":"hi","temperature":2.5}"#,
+            r#"{"prompt":"hi","top_p":0.0}"#,
+            r#"{"prompt":"hi","top_p":1.5}"#,
+            r#"{"prompt":"hi","min_p":-0.1}"#,
+            r#"{"prompt":"hi","repetition_penalty":0.0}"#,
+            r#"{"prompt":"hi","presence_penalty":3.0}"#,
+            r#"{"prompt":"hi","frequency_penalty":-3.0}"#,
+        ] {
+            let parsed: CompletionRequest = serde_json::from_str(body).unwrap();
+            let err = validate_serve_sampling(&parsed.sampling.into_params()).unwrap_err();
+            assert_eq!(err.0, 400, "expected 400 for body {body}, got {:?}", err);
+        }
+
+        // Non-finite NaN directly on SamplingParams is rejected with 400.
+        let nan_params = SamplingParams {
+            temperature: f32::NAN,
+            ..SamplingParams::default()
+        };
+        assert_eq!(validate_serve_sampling(&nan_params).unwrap_err().0, 400);
+
+        // Logprobs response fields remain 501 until response formatting is wired.
+        let lp_req: CompletionRequest =
+            serde_json::from_str(r#"{"prompt":"hi","logprobs":true}"#).unwrap();
+        assert_eq!(
+            validate_serve_sampling(&lp_req.sampling.into_params())
+                .unwrap_err()
+                .0,
+            501
+        );
     }
 }
