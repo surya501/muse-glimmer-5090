@@ -97,6 +97,7 @@ pub struct PtxKernels {
     pub dflash2_silu_mul_bf16: CUfunction,
     pub muse_w4a16_nvfp4_splitk_f32: CUfunction,
     pub muse_splitk_reduce_bf16: CUfunction,
+    pub k_sample_verify_row: CUfunction,
 }
 
 unsafe impl Send for PtxKernels {}
@@ -296,6 +297,7 @@ impl PtxKernels {
             dflash2_silu_mul_bf16: load_fn(module, "dflash2_silu_mul_bf16")?,
             muse_w4a16_nvfp4_splitk_f32: load_fn(module, "muse_w4a16_nvfp4_splitk_f32")?,
             muse_splitk_reduce_bf16: load_fn(module, "muse_splitk_reduce_bf16")?,
+            k_sample_verify_row: load_fn(module, "dflash2_sample_verify_row_bf16")?,
             module,
         })
     }
@@ -1539,6 +1541,50 @@ impl PtxKernels {
                 stream,
                 &mut params,
                 "muse_splitk_reduce_bf16",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_sample_verify_row_bf16(
+        &self,
+        stream: cudaStream_t,
+        num_rows: i32,
+        mut logits: *const c_void,
+        mut draft_ids: *const c_void,
+        mut u_accept: *const c_void,
+        mut u_sample: *const c_void,
+        mut inv_temp: *const c_void,
+        mut min_p_arr: *const c_void,
+        mut top_p_arr: *const c_void,
+        mut top_k_arr: *const c_void,
+        mut out_accepted: *mut c_void,
+        mut out_token: *mut c_void,
+        mut out_fallback: *mut c_void,
+        mut vocab_size: i32,
+    ) -> Result<()> {
+        let mut params: [*mut c_void; 12] = [
+            &mut logits as *mut _ as *mut c_void,
+            &mut draft_ids as *mut _ as *mut c_void,
+            &mut u_accept as *mut _ as *mut c_void,
+            &mut u_sample as *mut _ as *mut c_void,
+            &mut inv_temp as *mut _ as *mut c_void,
+            &mut min_p_arr as *mut _ as *mut c_void,
+            &mut top_p_arr as *mut _ as *mut c_void,
+            &mut top_k_arr as *mut _ as *mut c_void,
+            &mut out_accepted as *mut _ as *mut c_void,
+            &mut out_token as *mut _ as *mut c_void,
+            &mut out_fallback as *mut _ as *mut c_void,
+            &mut vocab_size as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            launch(
+                self.k_sample_verify_row,
+                (num_rows as u32, 1, 1),
+                (256, 1, 1),
+                stream,
+                &mut params,
+                "dflash2_sample_verify_row_bf16",
             )
         }
     }

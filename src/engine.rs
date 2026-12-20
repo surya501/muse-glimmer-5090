@@ -8,6 +8,7 @@ use crate::sampling::{
 use crate::weights::*;
 use anyhow::{bail, Result};
 use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::path::PathBuf;
@@ -410,42 +411,195 @@ fn cuda_graph_enabled() -> bool {
     cuda_graph_enabled_from_val(val.as_deref())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct GraphShapeKey {
-    b: usize,
-    k_blk: usize,
-    t_verify: usize,
+fn multi_bucket_enabled_from_val(val: Option<&str>) -> bool {
+    match val {
+        None => true,
+        Some(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+    }
 }
 
-struct GraphCache {
-    key: Option<GraphShapeKey>,
+fn multi_bucket_enabled() -> bool {
+    let val = std::env::var("MUSE_MULTI_BUCKET").ok();
+    multi_bucket_enabled_from_val(val.as_deref())
+}
+
+fn gpu_sampling_enabled_from_val(val: Option<&str>) -> bool {
+    match val {
+        None => true,
+        Some(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+    }
+}
+
+pub(crate) fn gpu_sampling_enabled() -> bool {
+    let val = std::env::var("MUSE_GPU_SAMPLING").ok();
+    gpu_sampling_enabled_from_val(val.as_deref())
+}
+
+/// Returns `true` when `params` can execute natively on the GPU sampling/verification kernel
+/// (`temperature > 0`, optional `top_p <= 1.0`, optional `min_p >= 0.0`, no penalties, no `top_k`).
+#[inline]
+pub(crate) fn can_use_gpu_sampling(params: &SamplingParams) -> bool {
+    !params.is_greedy() && params.temperature > 0.0 && !params.has_penalties() && params.top_k == 0
+}
+
+const MAX_GRAPH_BUCKETS: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct GraphShapeKey {
+    pub(crate) b: usize,
+    pub(crate) k_blk: usize,
+    pub(crate) t_verify: usize,
+}
+
+impl GraphShapeKey {
+    #[inline]
+    pub(crate) fn m_batch(self) -> usize {
+        self.b * self.k_blk
+    }
+
+    /// True when this bucket executes ragged DSpark verification (`t_verify < b * k_blk`),
+    /// or when it is the full-batch bucket of a DSpark-configured engine.
+    /// Smaller buckets whose `t_verify == b * k_blk` automatically use the faster Fixed-K path.
+    #[inline]
+    pub(crate) fn uses_dspark(self, engine_use_dspark: bool, engine_b: usize) -> bool {
+        if self.t_verify < self.b * self.k_blk {
+            true
+        } else if self.b == engine_b {
+            engine_use_dspark
+        } else {
+            false
+        }
+    }
+}
+
+/// Select the smallest safe CUDA Graph bucket covering `active_span` slots without truncating
+/// any active slot index.
+///
+/// Because KV caches (`t_kcache`, `t_vcache`, `d_kcache`, `d_vcache`), `d_pos_per_req`, and
+/// `d_anchor_ids` are indexed directly by slot index `b in 0..b_max`, `eff_b` is guaranteed to
+/// satisfy `eff_b >= active_span.max(1)` (capped at `b_max`).
+pub(crate) fn select_active_bucket(
+    active_span: usize,
+    b_max: usize,
+    k_blk: usize,
+    t_max: usize,
+) -> GraphShapeKey {
+    const CANDIDATES: [usize; 7] = [1, 2, 4, 8, 16, 32, 64];
+    let b_cap = b_max.max(1);
+    let needed = active_span.max(1).min(b_cap);
+    let eff_b = CANDIDATES
+        .iter()
+        .copied()
+        .find(|&c| c >= needed)
+        .unwrap_or(b_cap)
+        .min(b_cap);
+
+    let full_m = b_cap * k_blk;
+    let eff_m = eff_b * k_blk;
+    let eff_t = if t_max == 0 || t_max >= full_m {
+        eff_m
+    } else {
+        t_max.min(eff_m)
+    };
+
+    GraphShapeKey {
+        b: eff_b,
+        k_blk,
+        t_verify: eff_t,
+    }
+}
+
+struct CapturedGraphs {
     draft: Option<CudaGraphExec>,
     verify: Option<CudaGraphExec>,
     ctx: Option<CudaGraphExec>,
 }
 
-impl GraphCache {
+impl CapturedGraphs {
     fn empty() -> Self {
         Self {
-            key: None,
             draft: None,
             verify: None,
             ctx: None,
         }
     }
+}
 
-    fn invalidate(&mut self) {
-        self.draft = None;
-        self.verify = None;
-        self.ctx = None;
-        self.key = None;
+struct GraphCache {
+    buckets: BTreeMap<GraphShapeKey, CapturedGraphs>,
+}
+
+impl GraphCache {
+    fn empty() -> Self {
+        Self {
+            buckets: BTreeMap::new(),
+        }
     }
 
     #[inline]
-    fn ensure_key(&mut self, key: GraphShapeKey) {
-        if self.key != Some(key) {
-            self.invalidate();
+    fn contains(&self, key: &GraphShapeKey) -> bool {
+        self.buckets.contains_key(key)
+    }
+
+    #[inline]
+    fn get(&self, key: &GraphShapeKey) -> Option<&CapturedGraphs> {
+        self.buckets.get(key)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn len(&self) -> usize {
+        self.buckets.len()
+    }
+
+    fn insert(&mut self, key: GraphShapeKey, graphs: CapturedGraphs) {
+        if self.buckets.len() >= MAX_GRAPH_BUCKETS && !self.buckets.contains_key(&key) {
+            if let Some(&evict_key) = self.buckets.keys().next() {
+                self.buckets.remove(&evict_key);
+            }
         }
+        self.buckets.insert(key, graphs);
+    }
+
+    fn clear(&mut self) {
+        self.buckets.clear();
+    }
+}
+
+struct GpuSamplingDeviceBufs {
+    d_draft_ids: DeviceBuf,
+    d_u_accept: DeviceBuf,
+    d_u_sample: DeviceBuf,
+    d_inv_temp: DeviceBuf,
+    d_min_p: DeviceBuf,
+    d_top_p: DeviceBuf,
+    d_top_k: DeviceBuf,
+    d_out_acc: DeviceBuf,
+    d_out_tok: DeviceBuf,
+    d_out_fb: DeviceBuf,
+}
+
+impl GpuSamplingDeviceBufs {
+    fn alloc(cap: usize) -> Result<Self> {
+        let n = cap.max(1);
+        Ok(Self {
+            d_draft_ids: DeviceBuf::alloc(n * 4)?,
+            d_u_accept: DeviceBuf::alloc(n * 4)?,
+            d_u_sample: DeviceBuf::alloc(n * 4)?,
+            d_inv_temp: DeviceBuf::alloc(n * 4)?,
+            d_min_p: DeviceBuf::alloc(n * 4)?,
+            d_top_p: DeviceBuf::alloc(n * 4)?,
+            d_top_k: DeviceBuf::alloc(n * 4)?,
+            d_out_acc: DeviceBuf::alloc(n * 4)?,
+            d_out_tok: DeviceBuf::alloc(n * 4)?,
+            d_out_fb: DeviceBuf::alloc(n * 4)?,
+        })
     }
 }
 
@@ -518,6 +672,7 @@ struct EngineInner {
     d_ctx_pos: DeviceBuf,
 
     graphs: GraphCache,
+    tuned_buckets: BTreeSet<GraphShapeKey>,
 
     ev0: cudaEvent_t,
     ev1: cudaEvent_t,
@@ -531,6 +686,8 @@ struct EngineInner {
     slot_sampling: Vec<SamplingParams>,
     slot_rng: Vec<SlotRng>,
     slot_history: Vec<TokenHistory>,
+    /// Lazily allocated 1-row GPU sampling buffers for `prefill_slot` (0 VRAM for greedy).
+    prefill_gpu_samp: Option<GpuSamplingDeviceBufs>,
 }
 
 impl Drop for EngineInner {
@@ -540,7 +697,7 @@ impl Drop for EngineInner {
                 let _ = cudaStreamSynchronize(self.stream);
             }
             // Destroy captured CUDA Graph executables before tearing down cuBLAS/stream.
-            self.graphs.invalidate();
+            self.graphs.clear();
             for ev in [self.ev0, self.ev1, self.ev2, self.ev3] {
                 if !ev.is_null() {
                     let _ = cudaEventDestroy(ev);
@@ -1070,6 +1227,7 @@ impl Engine<Init> {
                 d_ctx_req,
                 d_ctx_pos,
                 graphs: GraphCache::empty(),
+                tuned_buckets: BTreeSet::new(),
                 ev0,
                 ev1,
                 ev2,
@@ -1081,6 +1239,7 @@ impl Engine<Init> {
                 slot_sampling: vec![SamplingParams::default(); b],
                 slot_rng: (0..b).map(|_| SlotRng::new(None)).collect(),
                 slot_history: vec![TokenHistory::new(); b],
+                prefill_gpu_samp: None,
             },
             _state: PhantomData,
         })
@@ -1099,160 +1258,9 @@ impl Engine<Init> {
     /// Typestate enforces that autotuning strictly precedes prefill so untuned
     /// heuristic #0 plans can never shadow the tuned steady-state decode shapes.
     pub fn autotune(mut self) -> Result<Engine<Autotuned>> {
-        let m_draft_pad = align16(self.inner.m_batch) as i32;
-        let m_ver_pad = align16(self.inner.t_verify) as i32;
-        let tx = self.inner.buf_x_fp4.as_ptr();
-        let txs = self.inner.buf_x_scale_swz.as_ptr();
-        let stream = self.inner.stream;
-
-        let w_qkvg: Vec<&Nvfp4Weight> = (0..8)
-            .map(|l| &self.inner.weights.t_layers[l].qkvg_proj)
-            .collect();
-        let w_o: Vec<&Nvfp4Weight> = (0..8)
-            .map(|l| &self.inner.weights.t_layers[l].o_proj)
-            .collect();
-        let w_gu: Vec<&Nvfp4Weight> = (0..8)
-            .map(|l| &self.inner.weights.t_layers[l].mlp_gu_proj)
-            .collect();
-        let w_md: Vec<&Nvfp4Weight> = (0..8)
-            .map(|l| &self.inner.weights.t_layers[l].mlp_down)
-            .collect();
-        let w_dqkv: Vec<&Nvfp4Weight> = (0..D_LAYERS)
-            .map(|l| &self.inner.weights.d_layers[l].qkv_proj)
-            .collect();
-        let w_dk: Vec<&Nvfp4Weight> = (0..D_LAYERS)
-            .map(|l| &self.inner.weights.d_layers[l].k_proj)
-            .collect();
-        let w_fc = [&self.inner.weights.d_fc];
-        let w_lm = [&self.inner.weights.lm_head_w];
-
-        let qkvg_y = self.inner.buf_qkvg.as_mut_ptr();
-        let delta_y = self.inner.buf_delta.as_mut_ptr();
-        let mlp_gu_y = self.inner.buf_mlp_gu.as_mut_ptr();
-        let logits_y = self.inner.buf_logits.as_mut_ptr();
-        let k_y = self.inner.buf_k.as_mut_ptr();
-
-        self.inner.lt.tune_plan(
-            m_draft_pad,
-            6144,
-            D_MODEL as i32,
-            &w_dqkv,
-            tx,
-            txs,
-            qkvg_y,
-            stream,
-        )?;
-        self.inner.lt.tune_plan(
-            m_draft_pad,
-            D_MODEL as i32,
-            Q_DIM as i32,
-            &w_o,
-            tx,
-            txs,
-            delta_y,
-            stream,
-        )?;
-        self.inner.lt.tune_plan(
-            m_draft_pad,
-            (2 * D_MLP) as i32,
-            D_MODEL as i32,
-            &w_gu,
-            tx,
-            txs,
-            mlp_gu_y,
-            stream,
-        )?;
-        self.inner.lt.tune_plan(
-            m_draft_pad,
-            D_MODEL as i32,
-            D_MLP as i32,
-            &w_md,
-            tx,
-            txs,
-            delta_y,
-            stream,
-        )?;
-        self.inner.lt.tune_plan(
-            m_draft_pad,
-            VOCAB_SIZE as i32,
-            D_MODEL as i32,
-            &w_lm,
-            tx,
-            txs,
-            logits_y,
-            stream,
-        )?;
-
-        self.inner.lt.tune_plan(
-            m_ver_pad,
-            8704,
-            D_MODEL as i32,
-            &w_qkvg,
-            tx,
-            txs,
-            qkvg_y,
-            stream,
-        )?;
-        self.inner.lt.tune_plan(
-            m_ver_pad,
-            D_MODEL as i32,
-            Q_DIM as i32,
-            &w_o,
-            tx,
-            txs,
-            delta_y,
-            stream,
-        )?;
-        self.inner.lt.tune_plan(
-            m_ver_pad,
-            (2 * D_MLP) as i32,
-            D_MODEL as i32,
-            &w_gu,
-            tx,
-            txs,
-            mlp_gu_y,
-            stream,
-        )?;
-        self.inner.lt.tune_plan(
-            m_ver_pad,
-            D_MODEL as i32,
-            D_MLP as i32,
-            &w_md,
-            tx,
-            txs,
-            delta_y,
-            stream,
-        )?;
-        self.inner.lt.tune_plan(
-            m_ver_pad,
-            VOCAB_SIZE as i32,
-            D_MODEL as i32,
-            &w_lm,
-            tx,
-            txs,
-            logits_y,
-            stream,
-        )?;
-        self.inner.lt.tune_plan(
-            m_ver_pad,
-            D_MODEL as i32,
-            (NUM_CAPTURE * D_MODEL) as i32,
-            &w_fc,
-            tx,
-            txs,
-            delta_y,
-            stream,
-        )?;
-        self.inner.lt.tune_plan(
-            m_ver_pad,
-            D_KV_DIM as i32,
-            D_MODEL as i32,
-            &w_dk,
-            tx,
-            txs,
-            k_y,
-            stream,
-        )?;
+        let full_key = self.inner.graph_shape_key();
+        self.inner.autotune_for_bucket(full_key)?;
+        self.inner.tuned_buckets.insert(full_key);
 
         Ok(Engine {
             inner: self.inner,
@@ -1557,6 +1565,171 @@ impl EngineInner {
             )?;
             cuda_check(unsafe { cudaStreamSynchronize(stream) }, "prefill sync")?;
             tok0
+        } else if gpu_sampling_enabled() && can_use_gpu_sampling(&self.slot_sampling[b]) {
+            // Native GPU sampling fast path: 0 bytes of `buf_logits` copied D2H unless fallback triggers.
+            self.slot_rng[b] = SlotRng::new(self.slot_sampling[b].seed);
+            self.append_draft_ctx_req(b, 0, p, 0)?;
+
+            let saved_rng = self.slot_rng[b].clone();
+            let draft_id: i32 = -1;
+            let u_accept: f32 = 1.0;
+            let u_sample: f32 = self.slot_rng[b].next_f32();
+            let inv_temp: f32 = 1.0 / self.slot_sampling[b].temperature;
+            let min_p: f32 = self.slot_sampling[b].min_p;
+            let top_p: f32 = self.slot_sampling[b].top_p;
+            let top_k: i32 = 0;
+
+            if self.prefill_gpu_samp.is_none() {
+                self.prefill_gpu_samp = Some(GpuSamplingDeviceBufs::alloc(1)?);
+            }
+            let gbuf = self.prefill_gpu_samp.as_mut().unwrap();
+            unsafe {
+                cuda_check(
+                    cudaMemcpyAsync(
+                        gbuf.d_draft_ids.as_mut_ptr(),
+                        &draft_id as *const i32 as *const c_void,
+                        4,
+                        CUDA_MEMCPY_HOST_TO_DEVICE,
+                        stream,
+                    ),
+                    "prefill samp draft_id",
+                )?;
+                cuda_check(
+                    cudaMemcpyAsync(
+                        gbuf.d_u_accept.as_mut_ptr(),
+                        &u_accept as *const f32 as *const c_void,
+                        4,
+                        CUDA_MEMCPY_HOST_TO_DEVICE,
+                        stream,
+                    ),
+                    "prefill samp u_accept",
+                )?;
+                cuda_check(
+                    cudaMemcpyAsync(
+                        gbuf.d_u_sample.as_mut_ptr(),
+                        &u_sample as *const f32 as *const c_void,
+                        4,
+                        CUDA_MEMCPY_HOST_TO_DEVICE,
+                        stream,
+                    ),
+                    "prefill samp u_sample",
+                )?;
+                cuda_check(
+                    cudaMemcpyAsync(
+                        gbuf.d_inv_temp.as_mut_ptr(),
+                        &inv_temp as *const f32 as *const c_void,
+                        4,
+                        CUDA_MEMCPY_HOST_TO_DEVICE,
+                        stream,
+                    ),
+                    "prefill samp inv_temp",
+                )?;
+                cuda_check(
+                    cudaMemcpyAsync(
+                        gbuf.d_min_p.as_mut_ptr(),
+                        &min_p as *const f32 as *const c_void,
+                        4,
+                        CUDA_MEMCPY_HOST_TO_DEVICE,
+                        stream,
+                    ),
+                    "prefill samp min_p",
+                )?;
+                cuda_check(
+                    cudaMemcpyAsync(
+                        gbuf.d_top_p.as_mut_ptr(),
+                        &top_p as *const f32 as *const c_void,
+                        4,
+                        CUDA_MEMCPY_HOST_TO_DEVICE,
+                        stream,
+                    ),
+                    "prefill samp top_p",
+                )?;
+                cuda_check(
+                    cudaMemcpyAsync(
+                        gbuf.d_top_k.as_mut_ptr(),
+                        &top_k as *const i32 as *const c_void,
+                        4,
+                        CUDA_MEMCPY_HOST_TO_DEVICE,
+                        stream,
+                    ),
+                    "prefill samp top_k",
+                )?;
+            }
+            self.kernels.launch_sample_verify_row_bf16(
+                stream,
+                1,
+                self.buf_logits.as_ptr(),
+                gbuf.d_draft_ids.as_ptr(),
+                gbuf.d_u_accept.as_ptr(),
+                gbuf.d_u_sample.as_ptr(),
+                gbuf.d_inv_temp.as_ptr(),
+                gbuf.d_min_p.as_ptr(),
+                gbuf.d_top_p.as_ptr(),
+                gbuf.d_top_k.as_ptr(),
+                gbuf.d_out_acc.as_mut_ptr(),
+                gbuf.d_out_tok.as_mut_ptr(),
+                gbuf.d_out_fb.as_mut_ptr(),
+                VOCAB_SIZE as i32,
+            )?;
+
+            let mut out_tok: i32 = 0;
+            let mut out_fb: i32 = 0;
+            unsafe {
+                cuda_check(
+                    cudaMemcpyAsync(
+                        &mut out_tok as *mut i32 as *mut c_void,
+                        gbuf.d_out_tok.as_ptr(),
+                        4,
+                        CUDA_MEMCPY_DEVICE_TO_HOST,
+                        stream,
+                    ),
+                    "prefill samp read out_tok",
+                )?;
+                cuda_check(
+                    cudaMemcpyAsync(
+                        &mut out_fb as *mut i32 as *mut c_void,
+                        gbuf.d_out_fb.as_ptr(),
+                        4,
+                        CUDA_MEMCPY_DEVICE_TO_HOST,
+                        stream,
+                    ),
+                    "prefill samp read out_fb",
+                )?;
+                cuda_check(cudaStreamSynchronize(stream), "prefill samp sync")?;
+            }
+
+            if out_fb == 0 {
+                out_tok
+            } else {
+                // Rare GPU fallback: restore RNG and run host BF16 sampling.
+                self.slot_rng[b] = saved_rng;
+                let mut h_logits_bf16 = vec![0u16; VOCAB_SIZE];
+                cuda_check(
+                    unsafe {
+                        cudaMemcpyAsync(
+                            h_logits_bf16.as_mut_ptr() as *mut c_void,
+                            self.buf_logits.as_ptr(),
+                            VOCAB_SIZE * 2,
+                            CUDA_MEMCPY_DEVICE_TO_HOST,
+                            stream,
+                        )
+                    },
+                    "prefill read logits_bf16 fallback",
+                )?;
+                cuda_check(
+                    unsafe { cudaStreamSynchronize(stream) },
+                    "prefill sync fallback",
+                )?;
+
+                let mut probs = Vec::with_capacity(VOCAB_SIZE);
+                compute_target_probs_bf16(
+                    &h_logits_bf16,
+                    &self.slot_sampling[b],
+                    &self.slot_history[b],
+                    &mut probs,
+                );
+                sample_categorical(&probs, self.slot_rng[b].next_f32())
+            }
         } else {
             // Non-greedy / penalized path: copy row 0 BF16 logits D2H and sample on host.
             self.slot_rng[b] = SlotRng::new(self.slot_sampling[b].seed);
@@ -1615,6 +1788,215 @@ impl EngineInner {
             reset_slot_sampling_in(&mut self.slot_sampling, &mut self.slot_history, b);
         }
         Ok(tok0)
+    }
+
+    /// Enqueue GPU sampling/verification for a single slot's contiguous verify rows
+    /// `[v_base .. v_base + rows)` on `self.stream`.
+    /// When `draft_on_device` is `false` (DSpark), `scratch.h_draft` is already on host and
+    /// uploaded H2D; when `true` (Fixed-K), `d_draft_ids[d_base + 1 .. d_base + rows]` is copied
+    /// D2D directly on GPU and only the bonus `-1` is uploaded H2D (zero extra syncs).
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_gpu_sample_slot(
+        &mut self,
+        scratch: &mut ServeScratch,
+        b: usize,
+        d_base: usize,
+        v_base: usize,
+        rows: usize,
+        draft_on_device: bool,
+    ) -> Result<SlotRng> {
+        let saved_rng = self.slot_rng[b].clone();
+        let params = &self.slot_sampling[b];
+        let inv_temp = 1.0 / params.temperature;
+        let min_p = params.min_p;
+        let top_p = params.top_p;
+        for i in 0..rows {
+            let idx = v_base + i;
+            let is_bonus = i + 1 == rows;
+            if !draft_on_device {
+                scratch.h_samp_draft_ids[idx] = if is_bonus {
+                    -1
+                } else {
+                    scratch.h_draft[d_base + i + 1]
+                };
+            }
+            scratch.h_samp_u_accept[idx] = if is_bonus {
+                1.0
+            } else {
+                self.slot_rng[b].next_f32()
+            };
+            scratch.h_samp_u_sample[idx] = self.slot_rng[b].next_f32();
+            scratch.h_samp_inv_temp[idx] = inv_temp;
+            scratch.h_samp_min_p[idx] = min_p;
+            scratch.h_samp_top_p[idx] = top_p;
+            scratch.h_samp_top_k[idx] = 0;
+        }
+        if draft_on_device {
+            scratch.h_samp_draft_ids[v_base + rows - 1] = -1;
+        }
+
+        let stream = self.stream;
+        let off_bytes = v_base * 4;
+        let n_bytes = rows * 4;
+        let d_draft_ids = scratch.d_samp_draft_ids.as_ref().unwrap();
+        let d_u_accept = scratch.d_samp_u_accept.as_ref().unwrap();
+        let d_u_sample = scratch.d_samp_u_sample.as_ref().unwrap();
+        let d_inv_temp = scratch.d_samp_inv_temp.as_ref().unwrap();
+        let d_min_p = scratch.d_samp_min_p.as_ref().unwrap();
+        let d_top_p = scratch.d_samp_top_p.as_ref().unwrap();
+        let d_top_k = scratch.d_samp_top_k.as_ref().unwrap();
+        let d_out_acc = scratch.d_samp_out_acc.as_ref().unwrap();
+        let d_out_tok = scratch.d_samp_out_tok.as_ref().unwrap();
+        let d_out_fb = scratch.d_samp_out_fb.as_ref().unwrap();
+
+        unsafe {
+            if draft_on_device {
+                if rows > 1 {
+                    cuda_check(
+                        cudaMemcpyAsync(
+                            d_draft_ids.byte_mut_ptr(off_bytes),
+                            self.d_draft_ids.byte_ptr((d_base + 1) * 4),
+                            (rows - 1) * 4,
+                            CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                            stream,
+                        ),
+                        "serve samp copy draft_ids d2d",
+                    )?;
+                }
+                cuda_check(
+                    cudaMemcpyAsync(
+                        d_draft_ids.byte_mut_ptr((v_base + rows - 1) * 4),
+                        scratch.h_samp_draft_ids[v_base + rows - 1..].as_ptr() as *const c_void,
+                        4,
+                        CUDA_MEMCPY_HOST_TO_DEVICE,
+                        stream,
+                    ),
+                    "serve samp copy bonus draft_id",
+                )?;
+            } else {
+                cuda_check(
+                    cudaMemcpyAsync(
+                        d_draft_ids.byte_mut_ptr(off_bytes),
+                        scratch.h_samp_draft_ids[v_base..].as_ptr() as *const c_void,
+                        n_bytes,
+                        CUDA_MEMCPY_HOST_TO_DEVICE,
+                        stream,
+                    ),
+                    "serve samp copy draft_ids",
+                )?;
+            }
+            cuda_check(
+                cudaMemcpyAsync(
+                    d_u_accept.byte_mut_ptr(off_bytes),
+                    scratch.h_samp_u_accept[v_base..].as_ptr() as *const c_void,
+                    n_bytes,
+                    CUDA_MEMCPY_HOST_TO_DEVICE,
+                    stream,
+                ),
+                "serve samp copy u_accept",
+            )?;
+            cuda_check(
+                cudaMemcpyAsync(
+                    d_u_sample.byte_mut_ptr(off_bytes),
+                    scratch.h_samp_u_sample[v_base..].as_ptr() as *const c_void,
+                    n_bytes,
+                    CUDA_MEMCPY_HOST_TO_DEVICE,
+                    stream,
+                ),
+                "serve samp copy u_sample",
+            )?;
+            cuda_check(
+                cudaMemcpyAsync(
+                    d_inv_temp.byte_mut_ptr(off_bytes),
+                    scratch.h_samp_inv_temp[v_base..].as_ptr() as *const c_void,
+                    n_bytes,
+                    CUDA_MEMCPY_HOST_TO_DEVICE,
+                    stream,
+                ),
+                "serve samp copy inv_temp",
+            )?;
+            cuda_check(
+                cudaMemcpyAsync(
+                    d_min_p.byte_mut_ptr(off_bytes),
+                    scratch.h_samp_min_p[v_base..].as_ptr() as *const c_void,
+                    n_bytes,
+                    CUDA_MEMCPY_HOST_TO_DEVICE,
+                    stream,
+                ),
+                "serve samp copy min_p",
+            )?;
+            cuda_check(
+                cudaMemcpyAsync(
+                    d_top_p.byte_mut_ptr(off_bytes),
+                    scratch.h_samp_top_p[v_base..].as_ptr() as *const c_void,
+                    n_bytes,
+                    CUDA_MEMCPY_HOST_TO_DEVICE,
+                    stream,
+                ),
+                "serve samp copy top_p",
+            )?;
+            cuda_check(
+                cudaMemcpyAsync(
+                    d_top_k.byte_mut_ptr(off_bytes),
+                    scratch.h_samp_top_k[v_base..].as_ptr() as *const c_void,
+                    n_bytes,
+                    CUDA_MEMCPY_HOST_TO_DEVICE,
+                    stream,
+                ),
+                "serve samp copy top_k",
+            )?;
+        }
+
+        self.kernels.launch_sample_verify_row_bf16(
+            stream,
+            rows as i32,
+            self.buf_logits.byte_ptr(v_base * VOCAB_SIZE * 2),
+            d_draft_ids.byte_ptr(off_bytes),
+            d_u_accept.byte_ptr(off_bytes),
+            d_u_sample.byte_ptr(off_bytes),
+            d_inv_temp.byte_ptr(off_bytes),
+            d_min_p.byte_ptr(off_bytes),
+            d_top_p.byte_ptr(off_bytes),
+            d_top_k.byte_ptr(off_bytes),
+            d_out_acc.byte_mut_ptr(off_bytes),
+            d_out_tok.byte_mut_ptr(off_bytes),
+            d_out_fb.byte_mut_ptr(off_bytes),
+            VOCAB_SIZE as i32,
+        )?;
+
+        unsafe {
+            cuda_check(
+                cudaMemcpyAsync(
+                    scratch.h_samp_out_acc[v_base..].as_mut_ptr() as *mut c_void,
+                    d_out_acc.byte_ptr(off_bytes),
+                    n_bytes,
+                    CUDA_MEMCPY_DEVICE_TO_HOST,
+                    stream,
+                ),
+                "serve samp read out_acc",
+            )?;
+            cuda_check(
+                cudaMemcpyAsync(
+                    scratch.h_samp_out_tok[v_base..].as_mut_ptr() as *mut c_void,
+                    d_out_tok.byte_ptr(off_bytes),
+                    n_bytes,
+                    CUDA_MEMCPY_DEVICE_TO_HOST,
+                    stream,
+                ),
+                "serve samp read out_tok",
+            )?;
+            cuda_check(
+                cudaMemcpyAsync(
+                    scratch.h_samp_out_fb[v_base..].as_mut_ptr() as *mut c_void,
+                    d_out_fb.byte_ptr(off_bytes),
+                    n_bytes,
+                    CUDA_MEMCPY_DEVICE_TO_HOST,
+                    stream,
+                ),
+                "serve samp read out_fb",
+            )?;
+        }
+        Ok(saved_rng)
     }
 }
 
@@ -1683,10 +2065,168 @@ impl EngineInner {
         }
     }
 
+    /// Autotune all cuBLASLt NVFP4 `(m, n, k)` plans required for `bucket`'s Draft (`b * k_blk`)
+    /// and Verify/Ctx (`t_verify`) shapes. Already-cached shapes hit the disk/in-memory cache
+    /// immediately.
+    fn autotune_for_bucket(&mut self, bucket: GraphShapeKey) -> Result<()> {
+        let m_draft_pad = align16(bucket.m_batch()) as i32;
+        let m_ver_pad = align16(bucket.t_verify) as i32;
+        let tx = self.buf_x_fp4.as_ptr();
+        let txs = self.buf_x_scale_swz.as_ptr();
+        let stream = self.stream;
+
+        let w_qkvg: Vec<&Nvfp4Weight> = (0..8)
+            .map(|l| &self.weights.t_layers[l].qkvg_proj)
+            .collect();
+        let w_o: Vec<&Nvfp4Weight> = (0..8).map(|l| &self.weights.t_layers[l].o_proj).collect();
+        let w_gu: Vec<&Nvfp4Weight> = (0..8)
+            .map(|l| &self.weights.t_layers[l].mlp_gu_proj)
+            .collect();
+        let w_md: Vec<&Nvfp4Weight> = (0..8).map(|l| &self.weights.t_layers[l].mlp_down).collect();
+        let w_dqkv: Vec<&Nvfp4Weight> = (0..D_LAYERS)
+            .map(|l| &self.weights.d_layers[l].qkv_proj)
+            .collect();
+        let w_dk: Vec<&Nvfp4Weight> = (0..D_LAYERS)
+            .map(|l| &self.weights.d_layers[l].k_proj)
+            .collect();
+        let w_fc = [&self.weights.d_fc];
+        let w_lm = [&self.weights.lm_head_w];
+
+        let qkvg_y = self.buf_qkvg.as_mut_ptr();
+        let delta_y = self.buf_delta.as_mut_ptr();
+        let mlp_gu_y = self.buf_mlp_gu.as_mut_ptr();
+        let logits_y = self.buf_logits.as_mut_ptr();
+        let k_y = self.buf_k.as_mut_ptr();
+
+        self.lt.tune_plan(
+            m_draft_pad,
+            6144,
+            D_MODEL as i32,
+            &w_dqkv,
+            tx,
+            txs,
+            qkvg_y,
+            stream,
+        )?;
+        self.lt.tune_plan(
+            m_draft_pad,
+            D_MODEL as i32,
+            Q_DIM as i32,
+            &w_o,
+            tx,
+            txs,
+            delta_y,
+            stream,
+        )?;
+        self.lt.tune_plan(
+            m_draft_pad,
+            (2 * D_MLP) as i32,
+            D_MODEL as i32,
+            &w_gu,
+            tx,
+            txs,
+            mlp_gu_y,
+            stream,
+        )?;
+        self.lt.tune_plan(
+            m_draft_pad,
+            D_MODEL as i32,
+            D_MLP as i32,
+            &w_md,
+            tx,
+            txs,
+            delta_y,
+            stream,
+        )?;
+        self.lt.tune_plan(
+            m_draft_pad,
+            VOCAB_SIZE as i32,
+            D_MODEL as i32,
+            &w_lm,
+            tx,
+            txs,
+            logits_y,
+            stream,
+        )?;
+
+        self.lt.tune_plan(
+            m_ver_pad,
+            8704,
+            D_MODEL as i32,
+            &w_qkvg,
+            tx,
+            txs,
+            qkvg_y,
+            stream,
+        )?;
+        self.lt.tune_plan(
+            m_ver_pad,
+            D_MODEL as i32,
+            Q_DIM as i32,
+            &w_o,
+            tx,
+            txs,
+            delta_y,
+            stream,
+        )?;
+        self.lt.tune_plan(
+            m_ver_pad,
+            (2 * D_MLP) as i32,
+            D_MODEL as i32,
+            &w_gu,
+            tx,
+            txs,
+            mlp_gu_y,
+            stream,
+        )?;
+        self.lt.tune_plan(
+            m_ver_pad,
+            D_MODEL as i32,
+            D_MLP as i32,
+            &w_md,
+            tx,
+            txs,
+            delta_y,
+            stream,
+        )?;
+        self.lt.tune_plan(
+            m_ver_pad,
+            VOCAB_SIZE as i32,
+            D_MODEL as i32,
+            &w_lm,
+            tx,
+            txs,
+            logits_y,
+            stream,
+        )?;
+        self.lt.tune_plan(
+            m_ver_pad,
+            D_MODEL as i32,
+            (NUM_CAPTURE * D_MODEL) as i32,
+            &w_fc,
+            tx,
+            txs,
+            delta_y,
+            stream,
+        )?;
+        self.lt.tune_plan(
+            m_ver_pad,
+            D_KV_DIM as i32,
+            D_MODEL as i32,
+            &w_dk,
+            tx,
+            txs,
+            k_y,
+            stream,
+        )?;
+
+        Ok(())
+    }
+
     /// Warm up cuBLAS BF16 GEMM internal state on transient scratch buffers before stream capture
     /// so lazy handle/workspace initialization never occurs inside a capture region.
-    fn warmup_cublas_for_capture(&self) -> Result<()> {
-        let m_batch = self.m_batch as i32;
+    fn warmup_cublas_for_capture(&self, m_batch: usize) -> Result<()> {
+        let m_batch = m_batch as i32;
         launch_bf16_gemm(
             self.cublas,
             self.buf_norm.as_ptr(),
@@ -1711,17 +2251,17 @@ impl EngineInner {
         )
     }
 
-    /// Enqueue Draft (5L + lm_head + topk16 + selector) kernels onto `self.stream`.
+    /// Enqueue Draft (5L + lm_head + topk16 + selector) kernels onto `self.stream` for `bucket`.
     /// All per-round varying state (`d_blk_ids`, `d_pos_per_req`, `d_anchor_ids`) is device-resident;
     /// every host scalar argument (`b`, `k_blk`, `m_batch`, `m_pad`, `draft_swa_cap`) is round-invariant.
-    fn enqueue_draft(&mut self) -> Result<()> {
+    fn enqueue_draft(&mut self, bucket: GraphShapeKey) -> Result<()> {
         let stream = self.stream;
-        let b = self.b as i32;
-        let k_blk = self.k_blk as i32;
-        let m_batch = self.m_batch;
+        let b = bucket.b as i32;
+        let k_blk = bucket.k_blk as i32;
+        let m_batch = bucket.m_batch();
         let m_pad = align16(m_batch);
         let draft_swa_cap = self.draft_swa_cap as i32;
-        let use_dspark = self.use_dspark;
+        let use_dspark = bucket.uses_dspark(self.use_dspark, self.b);
 
         self.kernels.launch_embed_rmsnorm(
             stream,
@@ -2052,19 +2592,19 @@ impl EngineInner {
         Ok(())
     }
 
-    /// Enqueue Target Verify (52L + lm_head + argmax) kernels onto `self.stream`.
+    /// Enqueue Target Verify (52L + lm_head + argmax) kernels onto `self.stream` for `bucket`.
     /// All per-round varying state (`d_draft_ids`/`d_rag_tok`, `d_pos_per_req`/`d_rag_req`/`d_rag_pos`)
     /// is device-resident; every host scalar argument (`b`, `k_blk`, `t_verify`, `t_pad`, `layer_cap`)
     /// is round-invariant.
-    fn enqueue_verify(&mut self) -> Result<()> {
+    fn enqueue_verify(&mut self, bucket: GraphShapeKey) -> Result<()> {
         let stream = self.stream;
-        let b = self.b as i32;
-        let k_blk = self.k_blk as i32;
-        let t_verify = self.t_verify;
+        let b = bucket.b as i32;
+        let k_blk = bucket.k_blk as i32;
+        let t_verify = bucket.t_verify;
         let t_pad = align16(t_verify);
         let cache_cap = self.cache_cap as i32;
         let target_swa_cap = self.target_swa_cap as i32;
-        let use_dspark = self.use_dspark;
+        let use_dspark = bucket.uses_dspark(self.use_dspark, self.b);
 
         let ver_in_ids = if use_dspark {
             self.d_rag_tok.as_ptr()
@@ -2348,12 +2888,12 @@ impl EngineInner {
         Ok(())
     }
 
-    /// Enqueue Batched Ctx KV (d_fc + rmsnorm + 5L K/V proj + ragged KV write) onto `self.stream`.
-    /// All per-round varying state (`d_ctx_req`, `d_ctx_pos`) is device-resident; every host scalar
-    /// argument (`t_verify`, `draft_swa_cap`) is round-invariant.
-    fn enqueue_ctx(&mut self) -> Result<()> {
+    /// Enqueue Batched Ctx KV (d_fc + rmsnorm + 5L K/V proj + ragged KV write) onto `self.stream`
+    /// for `bucket`. All per-round varying state (`d_ctx_req`, `d_ctx_pos`) is device-resident;
+    /// every host scalar argument (`t_verify`, `draft_swa_cap`) is round-invariant.
+    fn enqueue_ctx(&mut self, bucket: GraphShapeKey) -> Result<()> {
         let stream = self.stream;
-        let t_verify = self.t_verify;
+        let t_verify = bucket.t_verify;
         let draft_swa_cap = self.draft_swa_cap as i32;
 
         let use_w4a16_draft_fc = self.w4a16_mask.draft_fc && t_verify <= W4A16_MAX_M;
@@ -2458,87 +2998,114 @@ impl EngineInner {
         end_stream_capture_and_instantiate(stream)
     }
 
-    /// Capture Draft, Target Verify, and Batched Ctx CUDA Graphs keyed by `(b, k_blk, t_verify)`.
+    /// Capture Draft, Target Verify, and Batched Ctx CUDA Graphs for a single `bucket` and retain
+    /// them in the multi-bucket `GraphCache` without disturbing previously captured buckets.
     /// Respects opt-out `MUSE_CUDA_GRAPH=0` and falls back cleanly to ungraphed execution if
     /// capture fails for any reason.
-    fn capture_all_graphs(&mut self) {
-        self.graphs.invalidate();
+    fn capture_bucket_graphs(&mut self, bucket: GraphShapeKey) {
         if !cuda_graph_enabled() {
             return;
         }
-        if let Err(err) = self.warmup_cublas_for_capture() {
+        if let Err(err) = self.warmup_cublas_for_capture(bucket.m_batch()) {
             eprintln!(
-                "[cuda_graph] cuBLAS warmup failed ({}); falling back to ungraphed execution",
-                err
+                "[cuda_graph] cuBLAS warmup failed for b={} k={} t={} ({}); falling back to ungraphed execution",
+                bucket.b, bucket.k_blk, bucket.t_verify, err
             );
+            self.graphs.insert(bucket, CapturedGraphs::empty());
             return;
         }
 
+        let draft = match self.capture_single_graph(|s| s.enqueue_draft(bucket)) {
+            Ok(g) => Some(g),
+            Err(err) => {
+                eprintln!(
+                    "[cuda_graph] draft capture failed for b={} k={} t={} ({}); falling back to ungraphed draft",
+                    bucket.b, bucket.k_blk, bucket.t_verify, err
+                );
+                None
+            }
+        };
+        let verify = match self.capture_single_graph(|s| s.enqueue_verify(bucket)) {
+            Ok(g) => Some(g),
+            Err(err) => {
+                eprintln!(
+                    "[cuda_graph] verify capture failed for b={} k={} t={} ({}); falling back to ungraphed verify",
+                    bucket.b, bucket.k_blk, bucket.t_verify, err
+                );
+                None
+            }
+        };
+        let ctx = match self.capture_single_graph(|s| s.enqueue_ctx(bucket)) {
+            Ok(g) => Some(g),
+            Err(err) => {
+                eprintln!(
+                    "[cuda_graph] ctx capture failed for b={} k={} t={} ({}); falling back to ungraphed ctx",
+                    bucket.b, bucket.k_blk, bucket.t_verify, err
+                );
+                None
+            }
+        };
+        self.graphs
+            .insert(bucket, CapturedGraphs { draft, verify, ctx });
+    }
+
+    /// Ensure `bucket` has all required cuBLASLt plans autotuned and (when `MUSE_CUDA_GRAPH != 0`)
+    /// its `(draft, verify, ctx)` CUDA Graphs lazily captured in `self.graphs`.
+    fn ensure_bucket_ready(&mut self, bucket: GraphShapeKey) -> Result<()> {
+        if !self.tuned_buckets.contains(&bucket) {
+            self.autotune_for_bucket(bucket)?;
+            self.tuned_buckets.insert(bucket);
+        }
+        if cuda_graph_enabled() && !self.graphs.contains(&bucket) {
+            self.capture_bucket_graphs(bucket);
+        }
+        Ok(())
+    }
+
+    /// Capture Draft, Target Verify, and Batched Ctx CUDA Graphs for the full engine shape.
+    fn capture_all_graphs(&mut self) {
+        self.graphs.clear();
         let key = self.graph_shape_key();
-        let draft = match self.capture_single_graph(|s| s.enqueue_draft()) {
-            Ok(g) => Some(g),
-            Err(err) => {
-                eprintln!(
-                    "[cuda_graph] draft capture failed ({}); falling back to ungraphed draft",
-                    err
-                );
-                None
-            }
-        };
-        let verify = match self.capture_single_graph(|s| s.enqueue_verify()) {
-            Ok(g) => Some(g),
-            Err(err) => {
-                eprintln!(
-                    "[cuda_graph] verify capture failed ({}); falling back to ungraphed verify",
-                    err
-                );
-                None
-            }
-        };
-        let ctx = match self.capture_single_graph(|s| s.enqueue_ctx()) {
-            Ok(g) => Some(g),
-            Err(err) => {
-                eprintln!(
-                    "[cuda_graph] ctx capture failed ({}); falling back to ungraphed ctx",
-                    err
-                );
-                None
-            }
-        };
-        self.graphs.key = Some(key);
-        self.graphs.draft = draft;
-        self.graphs.verify = verify;
-        self.graphs.ctx = ctx;
+        self.capture_bucket_graphs(key);
+    }
+
+    fn launch_draft_for(&mut self, key: GraphShapeKey) -> Result<()> {
+        if let Some(exec) = self.graphs.get(&key).and_then(|g| g.draft.as_ref()) {
+            exec.launch(self.stream)
+        } else {
+            self.enqueue_draft(key)
+        }
+    }
+
+    fn launch_verify_for(&mut self, key: GraphShapeKey) -> Result<()> {
+        if let Some(exec) = self.graphs.get(&key).and_then(|g| g.verify.as_ref()) {
+            exec.launch(self.stream)
+        } else {
+            self.enqueue_verify(key)
+        }
+    }
+
+    fn launch_ctx_for(&mut self, key: GraphShapeKey) -> Result<()> {
+        if let Some(exec) = self.graphs.get(&key).and_then(|g| g.ctx.as_ref()) {
+            exec.launch(self.stream)
+        } else {
+            self.enqueue_ctx(key)
+        }
     }
 
     fn launch_draft(&mut self) -> Result<()> {
         let key = self.graph_shape_key();
-        self.graphs.ensure_key(key);
-        if let Some(ref exec) = self.graphs.draft {
-            exec.launch(self.stream)
-        } else {
-            self.enqueue_draft()
-        }
+        self.launch_draft_for(key)
     }
 
     fn launch_verify(&mut self) -> Result<()> {
         let key = self.graph_shape_key();
-        self.graphs.ensure_key(key);
-        if let Some(ref exec) = self.graphs.verify {
-            exec.launch(self.stream)
-        } else {
-            self.enqueue_verify()
-        }
+        self.launch_verify_for(key)
     }
 
     fn launch_ctx(&mut self) -> Result<()> {
         let key = self.graph_shape_key();
-        self.graphs.ensure_key(key);
-        if let Some(ref exec) = self.graphs.ctx {
-            exec.launch(self.stream)
-        } else {
-            self.enqueue_ctx()
-        }
+        self.launch_ctx_for(key)
     }
 }
 
@@ -3059,6 +3626,28 @@ impl Engine<Ready> {
             // Lazily allocated only when at least one active slot uses non-greedy sampling.
             h_verify_logits: Vec::new(),
             h_probs_f32: Vec::new(),
+            // Lazily allocated only on first GPU-sampled round (0 extra VRAM for greedy).
+            samp_cap: 0,
+            d_samp_draft_ids: None,
+            d_samp_u_accept: None,
+            d_samp_u_sample: None,
+            d_samp_inv_temp: None,
+            d_samp_min_p: None,
+            d_samp_top_p: None,
+            d_samp_top_k: None,
+            d_samp_out_acc: None,
+            d_samp_out_tok: None,
+            d_samp_out_fb: None,
+            h_samp_draft_ids: Vec::new(),
+            h_samp_u_accept: Vec::new(),
+            h_samp_u_sample: Vec::new(),
+            h_samp_inv_temp: Vec::new(),
+            h_samp_min_p: Vec::new(),
+            h_samp_top_p: Vec::new(),
+            h_samp_top_k: Vec::new(),
+            h_samp_out_acc: Vec::new(),
+            h_samp_out_tok: Vec::new(),
+            h_samp_out_fb: Vec::new(),
         }
     }
 
@@ -3104,22 +3693,22 @@ impl Engine<Ready> {
         F: FnMut(usize, i32) -> bool,
     {
         let t_round0 = Instant::now();
-        let b_count = self.inner.b;
+        let b_max = self.inner.b;
         let k_blk = self.inner.k_blk;
-        let m_batch = self.inner.m_batch;
-        let t_verify = self.inner.t_verify;
-        let use_dspark = self.inner.use_dspark;
+        let t_max = self.inner.t_verify;
+        let engine_use_dspark = self.inner.use_dspark;
         let stream = self.inner.stream;
 
         let mut finished: Vec<(usize, &'static str)> = Vec::new();
         let mut active_before_draft = 0usize;
-        for b in 0..b_count {
+        let mut active_span = 0usize;
+        for b in 0..b_max {
             if !self.inner.done[b]
                 && is_slot_kv_exhausted(
                     self.inner.cur_pos[b],
                     k_blk,
                     self.inner.cache_cap,
-                    use_dspark,
+                    engine_use_dspark,
                 )
             {
                 self.inner.done[b] = true;
@@ -3132,13 +3721,8 @@ impl Engine<Ready> {
             }
             if !self.inner.done[b] {
                 active_before_draft += 1;
+                active_span = b + 1;
             }
-            scratch.h_pos[b] = if self.inner.done[b] {
-                1
-            } else {
-                self.inner.cur_pos[b]
-            };
-            scratch.h_blk_ids[b * k_blk] = self.inner.anchor_ids[b];
         }
         if active_before_draft == 0 {
             return Ok(ServeRoundOutcome {
@@ -3150,12 +3734,50 @@ impl Engine<Ready> {
             });
         }
 
+        let mut bucket = if multi_bucket_enabled() {
+            select_active_bucket(active_span, b_max, k_blk, t_max)
+        } else {
+            self.inner.graph_shape_key()
+        };
+        // Safety guard: Fixed-K batched verify writes `k_blk` positions `[pos .. pos + k_blk)` per
+        // slot. On a DSpark server, if any active slot is within `k_blk - 1` tokens of `cache_cap`,
+        // stay on the full DSpark ragged bucket so `kv_remaining_budget` clamps writes safely.
+        if engine_use_dspark && !bucket.uses_dspark(engine_use_dspark, b_max) {
+            let any_near_cap = (0..bucket.b).any(|b| {
+                !self.inner.done[b]
+                    && is_slot_kv_exhausted(
+                        self.inner.cur_pos[b],
+                        k_blk,
+                        self.inner.cache_cap,
+                        false,
+                    )
+            });
+            if any_near_cap {
+                bucket = self.inner.graph_shape_key();
+            }
+        }
+        self.inner.ensure_bucket_ready(bucket)?;
+
+        let eff_b = bucket.b;
+        let eff_m = bucket.m_batch();
+        let eff_t = bucket.t_verify;
+        let bucket_use_dspark = bucket.uses_dspark(engine_use_dspark, b_max);
+
+        for b in 0..eff_b {
+            scratch.h_pos[b] = if self.inner.done[b] {
+                1
+            } else {
+                self.inner.cur_pos[b]
+            };
+            scratch.h_blk_ids[b * k_blk] = self.inner.anchor_ids[b];
+        }
+
         unsafe {
             cuda_check(
                 cudaMemcpyAsync(
                     self.inner.d_pos_per_req.as_mut_ptr(),
                     scratch.h_pos.as_ptr() as *const c_void,
-                    b_count * 4,
+                    eff_b * 4,
                     CUDA_MEMCPY_HOST_TO_DEVICE,
                     stream,
                 ),
@@ -3165,7 +3787,7 @@ impl Engine<Ready> {
                 cudaMemcpyAsync(
                     self.inner.d_anchor_ids.as_mut_ptr(),
                     self.inner.anchor_ids.as_ptr() as *const c_void,
-                    b_count * 4,
+                    eff_b * 4,
                     CUDA_MEMCPY_HOST_TO_DEVICE,
                     stream,
                 ),
@@ -3175,22 +3797,24 @@ impl Engine<Ready> {
                 cudaMemcpyAsync(
                     self.inner.d_blk_ids.as_mut_ptr(),
                     scratch.h_blk_ids.as_ptr() as *const c_void,
-                    m_batch * 4,
+                    eff_m * 4,
                     CUDA_MEMCPY_HOST_TO_DEVICE,
                     stream,
                 ),
                 "serve copy blk_ids",
             )?;
         }
-        self.inner.launch_draft()?;
+        self.inner.launch_draft_for(bucket)?;
+        let gpu_samp_on = gpu_sampling_enabled();
+        let mut gpu_samp_saved_rng: Vec<Option<SlotRng>> = Vec::new();
 
-        if use_dspark {
+        if bucket_use_dspark {
             unsafe {
                 cuda_check(
                     cudaMemcpyAsync(
                         scratch.h_draft.as_mut_ptr() as *mut c_void,
                         self.inner.d_draft_ids.as_ptr(),
-                        m_batch * 4,
+                        eff_m * 4,
                         CUDA_MEMCPY_DEVICE_TO_HOST,
                         stream,
                     ),
@@ -3200,7 +3824,7 @@ impl Engine<Ready> {
                     cudaMemcpyAsync(
                         scratch.h_surv.as_mut_ptr() as *mut c_void,
                         self.inner.d_surv_probs.as_ptr(),
-                        m_batch * 4,
+                        eff_m * 4,
                         CUDA_MEMCPY_DEVICE_TO_HOST,
                         stream,
                     ),
@@ -3210,7 +3834,7 @@ impl Engine<Ready> {
             }
 
             let mut active_cnt = 0usize;
-            for b in 0..b_count {
+            for b in 0..eff_b {
                 if self.inner.done[b] {
                     scratch.verify_len[b] = 0;
                 } else {
@@ -3224,10 +3848,10 @@ impl Engine<Ready> {
                     }
                 }
             }
-            let extra_budget = t_verify.saturating_sub(active_cnt);
+            let extra_budget = eff_t.saturating_sub(active_cnt);
             if extra_budget > 0 && k_blk > 1 {
                 let mut cands: Vec<(f32, usize)> = Vec::with_capacity(active_cnt * (k_blk - 1));
-                for b in 0..b_count {
+                for b in 0..eff_b {
                     if self.inner.done[b] || scratch.verify_len[b] == 0 {
                         continue;
                     }
@@ -3246,17 +3870,17 @@ impl Engine<Ready> {
                 }
             }
 
-            scratch.h_rag_tok.fill(0);
-            scratch.h_rag_req.fill(-1);
-            scratch.h_rag_pos.fill(0);
+            scratch.h_rag_tok[..eff_t].fill(0);
+            scratch.h_rag_req[..eff_t].fill(-1);
+            scratch.h_rag_pos[..eff_t].fill(0);
             let mut off = 0usize;
-            for b in 0..b_count {
+            for b in 0..eff_b {
                 scratch.rag_start[b] = off;
                 let vl = scratch.verify_len[b];
                 if vl > 0 {
                     validate_kv_write_range(
                         b,
-                        b_count,
+                        b_max,
                         self.inner.cur_pos[b],
                         vl,
                         self.inner.cache_cap,
@@ -3264,7 +3888,7 @@ impl Engine<Ready> {
                     )?;
                 }
                 for j in 0..vl {
-                    if off >= t_verify {
+                    if off >= eff_t {
                         break;
                     }
                     scratch.h_rag_tok[off] = scratch.h_draft[b * k_blk + j];
@@ -3279,7 +3903,7 @@ impl Engine<Ready> {
                     cudaMemcpyAsync(
                         self.inner.d_rag_tok.as_mut_ptr(),
                         scratch.h_rag_tok.as_ptr() as *const c_void,
-                        t_verify * 4,
+                        eff_t * 4,
                         CUDA_MEMCPY_HOST_TO_DEVICE,
                         stream,
                     ),
@@ -3289,7 +3913,7 @@ impl Engine<Ready> {
                     cudaMemcpyAsync(
                         self.inner.d_rag_req.as_mut_ptr(),
                         scratch.h_rag_req.as_ptr() as *const c_void,
-                        t_verify * 4,
+                        eff_t * 4,
                         CUDA_MEMCPY_HOST_TO_DEVICE,
                         stream,
                     ),
@@ -3299,20 +3923,50 @@ impl Engine<Ready> {
                     cudaMemcpyAsync(
                         self.inner.d_rag_pos.as_mut_ptr(),
                         scratch.h_rag_pos.as_ptr() as *const c_void,
-                        t_verify * 4,
+                        eff_t * 4,
                         CUDA_MEMCPY_HOST_TO_DEVICE,
                         stream,
                     ),
                     "serve copy rag_pos",
                 )?;
             }
-            self.inner.launch_verify()?;
-            let any_non_greedy = (0..b_count)
-                .any(|b| !self.inner.done[b] && !self.inner.slot_sampling[b].is_greedy());
-            if any_non_greedy {
-                let needed = t_verify * VOCAB_SIZE;
+            self.inner.launch_verify_for(bucket)?;
+            let any_gpu_samp = gpu_samp_on
+                && (0..eff_b).any(|b| {
+                    !self.inner.done[b] && can_use_gpu_sampling(&self.inner.slot_sampling[b])
+                });
+            let any_cpu_samp = (0..eff_b).any(|b| {
+                !self.inner.done[b]
+                    && !self.inner.slot_sampling[b].is_greedy()
+                    && !(gpu_samp_on && can_use_gpu_sampling(&self.inner.slot_sampling[b]))
+            });
+            if any_cpu_samp {
+                let needed = eff_t * VOCAB_SIZE;
                 if scratch.h_verify_logits.len() < needed {
                     scratch.h_verify_logits.resize(needed, 0);
+                }
+            }
+            if any_gpu_samp {
+                scratch.ensure_gpu_sampling_bufs(t_max)?;
+                gpu_samp_saved_rng.resize(eff_b, None);
+                for b in 0..eff_b {
+                    if self.inner.done[b] || !can_use_gpu_sampling(&self.inner.slot_sampling[b]) {
+                        continue;
+                    }
+                    let v_base = scratch.rag_start[b];
+                    let rows = scratch.verify_len[b].min(eff_t.saturating_sub(v_base));
+                    if rows == 0 {
+                        continue;
+                    }
+                    let saved = self.inner.enqueue_gpu_sample_slot(
+                        scratch,
+                        b,
+                        b * k_blk,
+                        v_base,
+                        rows,
+                        false,
+                    )?;
+                    gpu_samp_saved_rng[b] = Some(saved);
                 }
             }
             unsafe {
@@ -3320,19 +3974,22 @@ impl Engine<Ready> {
                     cudaMemcpyAsync(
                         scratch.h_verify.as_mut_ptr() as *mut c_void,
                         self.inner.d_verify_ids.as_ptr(),
-                        t_verify * 4,
+                        eff_t * 4,
                         CUDA_MEMCPY_DEVICE_TO_HOST,
                         stream,
                     ),
                     "serve copy verify_ids",
                 )?;
-                if any_non_greedy {
-                    for b in 0..b_count {
-                        if self.inner.done[b] || self.inner.slot_sampling[b].is_greedy() {
+                if any_cpu_samp {
+                    for b in 0..eff_b {
+                        if self.inner.done[b]
+                            || self.inner.slot_sampling[b].is_greedy()
+                            || (gpu_samp_on && can_use_gpu_sampling(&self.inner.slot_sampling[b]))
+                        {
                             continue;
                         }
                         let v_base = scratch.rag_start[b];
-                        let rows = scratch.verify_len[b].min(t_verify.saturating_sub(v_base));
+                        let rows = scratch.verify_len[b].min(eff_t.saturating_sub(v_base));
                         if rows == 0 {
                             continue;
                         }
@@ -3352,23 +4009,57 @@ impl Engine<Ready> {
                 cuda_check(cudaStreamSynchronize(stream), "serve sync verify")?;
             }
         } else {
-            for b in 0..b_count {
+            for b in 0..eff_b {
                 validate_kv_write_range(
                     b,
-                    b_count,
+                    b_max,
                     scratch.h_pos[b],
                     k_blk,
                     self.inner.cache_cap,
                     "serve fixed verify",
                 )?;
             }
-            self.inner.launch_verify()?;
-            let any_non_greedy = (0..b_count)
-                .any(|b| !self.inner.done[b] && !self.inner.slot_sampling[b].is_greedy());
-            if any_non_greedy {
-                let needed = t_verify * VOCAB_SIZE;
+            self.inner.launch_verify_for(bucket)?;
+            for b in 0..eff_b {
+                scratch.verify_len[b] = k_blk;
+                scratch.rag_start[b] = b * k_blk;
+            }
+            let any_gpu_samp = gpu_samp_on
+                && (0..eff_b).any(|b| {
+                    !self.inner.done[b] && can_use_gpu_sampling(&self.inner.slot_sampling[b])
+                });
+            let any_cpu_samp = (0..eff_b).any(|b| {
+                !self.inner.done[b]
+                    && !self.inner.slot_sampling[b].is_greedy()
+                    && !(gpu_samp_on && can_use_gpu_sampling(&self.inner.slot_sampling[b]))
+            });
+            if any_cpu_samp {
+                let needed = eff_t * VOCAB_SIZE;
                 if scratch.h_verify_logits.len() < needed {
                     scratch.h_verify_logits.resize(needed, 0);
+                }
+            }
+            if any_gpu_samp {
+                scratch.ensure_gpu_sampling_bufs(t_max)?;
+                gpu_samp_saved_rng.resize(eff_b, None);
+                for b in 0..eff_b {
+                    if self.inner.done[b] || !can_use_gpu_sampling(&self.inner.slot_sampling[b]) {
+                        continue;
+                    }
+                    let v_base = b * k_blk;
+                    let rows = k_blk.min(eff_t.saturating_sub(v_base));
+                    if rows == 0 {
+                        continue;
+                    }
+                    let saved = self.inner.enqueue_gpu_sample_slot(
+                        scratch,
+                        b,
+                        b * k_blk,
+                        v_base,
+                        rows,
+                        true,
+                    )?;
+                    gpu_samp_saved_rng[b] = Some(saved);
                 }
             }
             unsafe {
@@ -3376,7 +4067,7 @@ impl Engine<Ready> {
                     cudaMemcpyAsync(
                         scratch.h_draft.as_mut_ptr() as *mut c_void,
                         self.inner.d_draft_ids.as_ptr(),
-                        m_batch * 4,
+                        eff_m * 4,
                         CUDA_MEMCPY_DEVICE_TO_HOST,
                         stream,
                     ),
@@ -3386,19 +4077,22 @@ impl Engine<Ready> {
                     cudaMemcpyAsync(
                         scratch.h_verify.as_mut_ptr() as *mut c_void,
                         self.inner.d_verify_ids.as_ptr(),
-                        t_verify * 4,
+                        eff_t * 4,
                         CUDA_MEMCPY_DEVICE_TO_HOST,
                         stream,
                     ),
                     "serve copy verify_ids",
                 )?;
-                if any_non_greedy {
-                    for b in 0..b_count {
-                        if self.inner.done[b] || self.inner.slot_sampling[b].is_greedy() {
+                if any_cpu_samp {
+                    for b in 0..eff_b {
+                        if self.inner.done[b]
+                            || self.inner.slot_sampling[b].is_greedy()
+                            || (gpu_samp_on && can_use_gpu_sampling(&self.inner.slot_sampling[b]))
+                        {
                             continue;
                         }
                         let v_base = b * k_blk;
-                        let rows = k_blk.min(t_verify.saturating_sub(v_base));
+                        let rows = k_blk.min(eff_t.saturating_sub(v_base));
                         if rows == 0 {
                             continue;
                         }
@@ -3417,19 +4111,15 @@ impl Engine<Ready> {
                 }
                 cuda_check(cudaStreamSynchronize(stream), "serve sync verify fixed")?;
             }
-            for b in 0..b_count {
-                scratch.verify_len[b] = k_blk;
-                scratch.rag_start[b] = b * k_blk;
-            }
         }
 
-        scratch.h_ctx_req.fill(-1);
-        scratch.h_ctx_pos.fill(0);
+        scratch.h_ctx_req[..eff_t].fill(-1);
+        scratch.h_ctx_pos[..eff_t].fill(0);
         let mut active_streams = 0usize;
         let mut tokens_accepted = 0usize;
         let mut verified_slots = 0usize;
 
-        for b in 0..b_count {
+        for b in 0..eff_b {
             if self.inner.done[b] {
                 continue;
             }
@@ -3439,19 +4129,68 @@ impl Engine<Ready> {
             let v_base = scratch.rag_start[b];
             let vlen = scratch.verify_len[b];
 
-            let (accepted, next_anc, hit_eos, client_stopped) =
-                if self.inner.slot_sampling[b].is_greedy() {
-                    // Zero-overhead greedy fast path: compare against GPU argmax `h_verify`.
-                    let mut accepted = 1usize;
-                    let mut next_anc = scratch.h_verify[v_base];
-                    let mut hit_eos = false;
-                    let mut client_stopped = false;
+            let (accepted, next_anc, hit_eos, client_stopped) = if self.inner.slot_sampling[b]
+                .is_greedy()
+            {
+                // Zero-overhead greedy fast path: compare against GPU argmax `h_verify`.
+                let mut accepted = 1usize;
+                let mut next_anc = scratch.h_verify[v_base];
+                let mut hit_eos = false;
+                let mut client_stopped = false;
 
-                    for i in 0..vlen.saturating_sub(1) {
+                for i in 0..vlen.saturating_sub(1) {
+                    if self.inner.generated[b].len() >= max_new_b {
+                        break;
+                    }
+                    if scratch.h_verify[v_base + i] == scratch.h_draft[d_base + i + 1] {
+                        let tok = scratch.h_draft[d_base + i + 1];
+                        self.inner.generated[b].push(tok);
+                        if !on_token(b, tok) {
+                            client_stopped = true;
+                        }
+                        accepted += 1;
+                        if eos_ids.contains(&tok) {
+                            hit_eos = true;
+                            break;
+                        }
+                        if client_stopped {
+                            break;
+                        }
                         if self.inner.generated[b].len() >= max_new_b {
                             break;
                         }
-                        if scratch.h_verify[v_base + i] == scratch.h_draft[d_base + i + 1] {
+                        next_anc = scratch.h_verify[v_base + i + 1];
+                    } else {
+                        next_anc = scratch.h_verify[v_base + i];
+                        break;
+                    }
+                }
+
+                if !hit_eos && !client_stopped && self.inner.generated[b].len() < max_new_b {
+                    self.inner.generated[b].push(next_anc);
+                    if !on_token(b, next_anc) {
+                        client_stopped = true;
+                    }
+                    if eos_ids.contains(&next_anc) {
+                        hit_eos = true;
+                    }
+                }
+                (accepted, next_anc, hit_eos, client_stopped)
+            } else if let Some(saved_rng) = gpu_samp_saved_rng.get_mut(b).and_then(Option::take) {
+                // Native GPU Leviathan-Chen rejection sampling (only 12 * vlen bytes copied D2H).
+                let rows = vlen.min(eff_t.saturating_sub(v_base));
+                let need_fallback = (0..rows).any(|i| scratch.h_samp_out_fb[v_base + i] != 0);
+                if !need_fallback {
+                    let mut accepted = 1usize;
+                    let mut next_anc: Option<i32> = None;
+                    let mut hit_eos = false;
+                    let mut client_stopped = false;
+
+                    for i in 0..rows.saturating_sub(1) {
+                        if self.inner.generated[b].len() >= max_new_b {
+                            break;
+                        }
+                        if scratch.h_samp_out_acc[v_base + i] == 1 {
                             let tok = scratch.h_draft[d_base + i + 1];
                             self.inner.generated[b].push(tok);
                             if !on_token(b, tok) {
@@ -3468,28 +4207,71 @@ impl Engine<Ready> {
                             if self.inner.generated[b].len() >= max_new_b {
                                 break;
                             }
-                            next_anc = scratch.h_verify[v_base + i + 1];
                         } else {
-                            next_anc = scratch.h_verify[v_base + i];
+                            next_anc = Some(scratch.h_samp_out_tok[v_base + i]);
                             break;
                         }
                     }
 
-                    if !hit_eos && !client_stopped && self.inner.generated[b].len() < max_new_b {
-                        self.inner.generated[b].push(next_anc);
-                        if !on_token(b, next_anc) {
-                            client_stopped = true;
-                        }
-                        if eos_ids.contains(&next_anc) {
-                            hit_eos = true;
+                    if next_anc.is_none()
+                        && !hit_eos
+                        && !client_stopped
+                        && self.inner.generated[b].len() < max_new_b
+                        && rows > 0
+                    {
+                        next_anc = Some(scratch.h_samp_out_tok[v_base + rows - 1]);
+                    }
+
+                    if let Some(tok) = next_anc {
+                        if !hit_eos && !client_stopped && self.inner.generated[b].len() < max_new_b
+                        {
+                            self.inner.generated[b].push(tok);
+                            if !on_token(b, tok) {
+                                client_stopped = true;
+                            }
+                            if eos_ids.contains(&tok) {
+                                hit_eos = true;
+                            }
                         }
                     }
-                    (accepted, next_anc, hit_eos, client_stopped)
+                    (
+                        accepted,
+                        next_anc.unwrap_or(self.inner.anchor_ids[b]),
+                        hit_eos,
+                        client_stopped,
+                    )
                 } else {
-                    // Exact Leviathan-Chen speculative rejection sampling on BF16 target logits.
-                    let rows = vlen.min(t_verify.saturating_sub(v_base));
-                    let slot_logits =
-                        &scratch.h_verify_logits[v_base * VOCAB_SIZE..(v_base + rows) * VOCAB_SIZE];
+                    // Rare GPU fallback: restore SlotRng, copy this slot's BF16 logits D2H,
+                    // and run exact CPU Leviathan-Chen verification.
+                    self.inner.slot_rng[b] = saved_rng;
+                    let needed = (v_base + rows) * VOCAB_SIZE;
+                    if scratch.h_verify_logits.len() < needed {
+                        scratch.h_verify_logits.resize(needed, 0);
+                    }
+                    if rows > 0 {
+                        unsafe {
+                            cuda_check(
+                                cudaMemcpyAsync(
+                                    scratch.h_verify_logits[v_base * VOCAB_SIZE..].as_mut_ptr()
+                                        as *mut c_void,
+                                    self.inner.buf_logits.byte_ptr(v_base * VOCAB_SIZE * 2),
+                                    rows * VOCAB_SIZE * 2,
+                                    CUDA_MEMCPY_DEVICE_TO_HOST,
+                                    stream,
+                                ),
+                                "serve copy verify_logits fallback",
+                            )?;
+                            cuda_check(
+                                cudaStreamSynchronize(stream),
+                                "serve sync verify fallback",
+                            )?;
+                        }
+                    }
+                    let slot_logits = if rows == 0 {
+                        &[][..]
+                    } else {
+                        &scratch.h_verify_logits[v_base * VOCAB_SIZE..(v_base + rows) * VOCAB_SIZE]
+                    };
                     let slot_draft = &scratch.h_draft[d_base..d_base + rows];
                     let out = verify_slot_non_greedy(
                         slot_logits,
@@ -3511,11 +4293,41 @@ impl Engine<Ready> {
                         out.hit_eos,
                         out.client_stopped,
                     )
+                }
+            } else {
+                // Exact Leviathan-Chen speculative rejection sampling on BF16 target logits.
+                let rows = vlen.min(eff_t.saturating_sub(v_base));
+                let slot_logits = if rows == 0 {
+                    &[][..]
+                } else {
+                    &scratch.h_verify_logits[v_base * VOCAB_SIZE..(v_base + rows) * VOCAB_SIZE]
                 };
+                let slot_draft = &scratch.h_draft[d_base..d_base + rows];
+                let out = verify_slot_non_greedy(
+                    slot_logits,
+                    VOCAB_SIZE,
+                    slot_draft,
+                    &self.inner.slot_sampling[b],
+                    &mut self.inner.slot_rng[b],
+                    &mut self.inner.slot_history[b],
+                    &mut self.inner.generated[b],
+                    max_new_b,
+                    eos_ids,
+                    self.inner.anchor_ids[b],
+                    &mut scratch.h_probs_f32,
+                    |tok| on_token(b, tok),
+                );
+                (
+                    out.accepted,
+                    out.next_anchor,
+                    out.hit_eos,
+                    out.client_stopped,
+                )
+            };
 
             validate_kv_write_range(
                 b,
-                b_count,
+                b_max,
                 self.inner.cur_pos[b],
                 accepted,
                 self.inner.cache_cap,
@@ -3535,7 +4347,7 @@ impl Engine<Ready> {
                     self.inner.cur_pos[b],
                     k_blk,
                     self.inner.cache_cap,
-                    use_dspark,
+                    engine_use_dspark,
                 );
             if hit_eos || client_stopped || hit_len {
                 self.inner.done[b] = true;
@@ -3558,7 +4370,7 @@ impl Engine<Ready> {
                 cudaMemcpyAsync(
                     self.inner.d_ctx_req.as_mut_ptr(),
                     scratch.h_ctx_req.as_ptr() as *const c_void,
-                    t_verify * 4,
+                    eff_t * 4,
                     CUDA_MEMCPY_HOST_TO_DEVICE,
                     stream,
                 ),
@@ -3568,14 +4380,14 @@ impl Engine<Ready> {
                 cudaMemcpyAsync(
                     self.inner.d_ctx_pos.as_mut_ptr(),
                     scratch.h_ctx_pos.as_ptr() as *const c_void,
-                    t_verify * 4,
+                    eff_t * 4,
                     CUDA_MEMCPY_HOST_TO_DEVICE,
                     stream,
                 ),
                 "serve copy ctx_pos",
             )?;
         }
-        self.inner.launch_ctx()?;
+        self.inner.launch_ctx_for(bucket)?;
         unsafe {
             cuda_check(cudaStreamSynchronize(stream), "serve sync ctx")?;
         }
@@ -3613,6 +4425,59 @@ pub struct ServeScratch {
     rag_start: Vec<usize>,
     h_verify_logits: Vec<u16>,
     h_probs_f32: Vec<f32>,
+    samp_cap: usize,
+    d_samp_draft_ids: Option<DeviceBuf>,
+    d_samp_u_accept: Option<DeviceBuf>,
+    d_samp_u_sample: Option<DeviceBuf>,
+    d_samp_inv_temp: Option<DeviceBuf>,
+    d_samp_min_p: Option<DeviceBuf>,
+    d_samp_top_p: Option<DeviceBuf>,
+    d_samp_top_k: Option<DeviceBuf>,
+    d_samp_out_acc: Option<DeviceBuf>,
+    d_samp_out_tok: Option<DeviceBuf>,
+    d_samp_out_fb: Option<DeviceBuf>,
+    h_samp_draft_ids: Vec<i32>,
+    h_samp_u_accept: Vec<f32>,
+    h_samp_u_sample: Vec<f32>,
+    h_samp_inv_temp: Vec<f32>,
+    h_samp_min_p: Vec<f32>,
+    h_samp_top_p: Vec<f32>,
+    h_samp_top_k: Vec<i32>,
+    h_samp_out_acc: Vec<i32>,
+    h_samp_out_tok: Vec<i32>,
+    h_samp_out_fb: Vec<i32>,
+}
+
+impl ServeScratch {
+    fn ensure_gpu_sampling_bufs(&mut self, t_max: usize) -> Result<()> {
+        let cap = t_max.max(1);
+        if self.d_samp_draft_ids.is_some() && self.samp_cap >= cap {
+            return Ok(());
+        }
+        let bytes = cap * 4;
+        self.d_samp_draft_ids = Some(DeviceBuf::alloc(bytes)?);
+        self.d_samp_u_accept = Some(DeviceBuf::alloc(bytes)?);
+        self.d_samp_u_sample = Some(DeviceBuf::alloc(bytes)?);
+        self.d_samp_inv_temp = Some(DeviceBuf::alloc(bytes)?);
+        self.d_samp_min_p = Some(DeviceBuf::alloc(bytes)?);
+        self.d_samp_top_p = Some(DeviceBuf::alloc(bytes)?);
+        self.d_samp_top_k = Some(DeviceBuf::alloc(bytes)?);
+        self.d_samp_out_acc = Some(DeviceBuf::alloc(bytes)?);
+        self.d_samp_out_tok = Some(DeviceBuf::alloc(bytes)?);
+        self.d_samp_out_fb = Some(DeviceBuf::alloc(bytes)?);
+        self.h_samp_draft_ids.resize(cap, -1);
+        self.h_samp_u_accept.resize(cap, 1.0);
+        self.h_samp_u_sample.resize(cap, 0.0);
+        self.h_samp_inv_temp.resize(cap, 1.0);
+        self.h_samp_min_p.resize(cap, 0.0);
+        self.h_samp_top_p.resize(cap, 1.0);
+        self.h_samp_top_k.resize(cap, 0);
+        self.h_samp_out_acc.resize(cap, 0);
+        self.h_samp_out_tok.resize(cap, 0);
+        self.h_samp_out_fb.resize(cap, 0);
+        self.samp_cap = cap;
+        Ok(())
+    }
 }
 
 struct NonGreedyVerifyOutcome {
@@ -3923,7 +4788,7 @@ mod tests {
     }
 
     #[test]
-    fn cuda_graph_env_opt_out_and_shape_cache_invalidation() {
+    fn cuda_graph_env_opt_out_and_multi_bucket_graph_cache() {
         assert!(cuda_graph_enabled_from_val(None));
         assert!(cuda_graph_enabled_from_val(Some("1")));
         assert!(cuda_graph_enabled_from_val(Some("true")));
@@ -3934,25 +4799,215 @@ mod tests {
         assert!(!cuda_graph_enabled_from_val(Some("OFF")));
         assert!(!cuda_graph_enabled_from_val(Some("no")));
 
+        assert!(multi_bucket_enabled_from_val(None));
+        assert!(multi_bucket_enabled_from_val(Some("1")));
+        assert!(multi_bucket_enabled_from_val(Some("true")));
+        assert!(!multi_bucket_enabled_from_val(Some("0")));
+        assert!(!multi_bucket_enabled_from_val(Some("false")));
+        assert!(!multi_bucket_enabled_from_val(Some("OFF")));
+
         let mut cache = GraphCache::empty();
+        assert_eq!(cache.len(), 0);
+
         let k1 = GraphShapeKey {
+            b: 1,
+            k_blk: 16,
+            t_verify: 16,
+        };
+        let k4 = GraphShapeKey {
             b: 4,
             k_blk: 16,
             t_verify: 64,
         };
-        let k2 = GraphShapeKey {
+        let k8 = GraphShapeKey {
             b: 8,
             k_blk: 16,
             t_verify: 128,
         };
-        cache.key = Some(k1);
-        cache.ensure_key(k1);
-        assert_eq!(cache.key, Some(k1));
-        cache.ensure_key(k2);
-        assert_eq!(cache.key, None);
-        assert!(cache.draft.is_none());
-        assert!(cache.verify.is_none());
-        assert!(cache.ctx.is_none());
+
+        cache.insert(k1, CapturedGraphs::empty());
+        cache.insert(k4, CapturedGraphs::empty());
+        cache.insert(k8, CapturedGraphs::empty());
+        assert_eq!(cache.len(), 3);
+        assert!(cache.contains(&k1));
+        assert!(cache.contains(&k4));
+        assert!(cache.contains(&k8));
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k4).is_some());
+        assert!(cache.get(&k8).is_some());
+
+        // Switching/re-inserting an existing bucket retains all other cached buckets.
+        cache.insert(k4, CapturedGraphs::empty());
+        assert_eq!(cache.len(), 3);
+        assert!(cache.contains(&k1));
+        assert!(cache.contains(&k8));
+
+        // Capacity cap holds at MAX_GRAPH_BUCKETS without unbounded growth.
+        for b in 1..=(MAX_GRAPH_BUCKETS + 4) {
+            let k = GraphShapeKey {
+                b,
+                k_blk: 16,
+                t_verify: b * 16,
+            };
+            cache.insert(k, CapturedGraphs::empty());
+        }
+        assert_eq!(cache.len(), MAX_GRAPH_BUCKETS);
+
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert!(!cache.contains(&k1));
+        assert!(!cache.contains(&k4));
+        assert!(!cache.contains(&k8));
+    }
+
+    #[test]
+    fn select_active_bucket_preserves_sparse_span_and_clamps_t_verify() {
+        // b_max = 1 (Fixed-K)
+        assert_eq!(
+            select_active_bucket(0, 1, 16, 16),
+            GraphShapeKey {
+                b: 1,
+                k_blk: 16,
+                t_verify: 16,
+            }
+        );
+        assert_eq!(
+            select_active_bucket(1, 1, 16, 0),
+            GraphShapeKey {
+                b: 1,
+                k_blk: 16,
+                t_verify: 16,
+            }
+        );
+
+        // b_max = 8, Fixed-K (t_max = 128 or 0)
+        assert_eq!(
+            select_active_bucket(1, 8, 16, 128),
+            GraphShapeKey {
+                b: 1,
+                k_blk: 16,
+                t_verify: 16,
+            }
+        );
+        assert_eq!(
+            select_active_bucket(2, 8, 16, 128),
+            GraphShapeKey {
+                b: 2,
+                k_blk: 16,
+                t_verify: 32,
+            }
+        );
+        assert_eq!(
+            select_active_bucket(3, 8, 16, 128),
+            GraphShapeKey {
+                b: 4,
+                k_blk: 16,
+                t_verify: 64,
+            }
+        );
+        // Sparse active slot 5 (active_span = 6) MUST pick eff_b = 8, never < 6.
+        let sparse_slot5 = select_active_bucket(6, 8, 16, 128);
+        assert!(sparse_slot5.b >= 6);
+        assert_eq!(
+            sparse_slot5,
+            GraphShapeKey {
+                b: 8,
+                k_blk: 16,
+                t_verify: 128,
+            }
+        );
+
+        // b_max = 8, DSpark (t_max = 64 < 8 * 16):
+        // Single active user (eff_b = 1) clamps eff_t = 16 -> Fixed-K fast path!
+        let b1_dspark = select_active_bucket(1, 8, 16, 64);
+        assert_eq!(
+            b1_dspark,
+            GraphShapeKey {
+                b: 1,
+                k_blk: 16,
+                t_verify: 16,
+            }
+        );
+        assert!(!b1_dspark.uses_dspark(true, 8));
+
+        let b2_dspark = select_active_bucket(2, 8, 16, 64);
+        assert_eq!(
+            b2_dspark,
+            GraphShapeKey {
+                b: 2,
+                k_blk: 16,
+                t_verify: 32,
+            }
+        );
+        assert!(!b2_dspark.uses_dspark(true, 8));
+
+        let b4_dspark = select_active_bucket(4, 8, 16, 64);
+        assert_eq!(
+            b4_dspark,
+            GraphShapeKey {
+                b: 4,
+                k_blk: 16,
+                t_verify: 64,
+            }
+        );
+        assert!(!b4_dspark.uses_dspark(true, 8));
+
+        // Slot 5 active (active_span = 6) -> eff_b = 8, eff_t = 64 -> DSpark ragged path.
+        let b8_dspark = select_active_bucket(6, 8, 16, 64);
+        assert_eq!(
+            b8_dspark,
+            GraphShapeKey {
+                b: 8,
+                k_blk: 16,
+                t_verify: 64,
+            }
+        );
+        assert!(b8_dspark.uses_dspark(true, 8));
+
+        // b_max = 80, DSpark (t_max = 256)
+        assert_eq!(
+            select_active_bucket(1, 80, 16, 256),
+            GraphShapeKey {
+                b: 1,
+                k_blk: 16,
+                t_verify: 16,
+            }
+        );
+        assert_eq!(
+            select_active_bucket(9, 80, 16, 256),
+            GraphShapeKey {
+                b: 16,
+                k_blk: 16,
+                t_verify: 256,
+            }
+        );
+        assert_eq!(
+            select_active_bucket(17, 80, 16, 256),
+            GraphShapeKey {
+                b: 32,
+                k_blk: 16,
+                t_verify: 256,
+            }
+        );
+        assert_eq!(
+            select_active_bucket(64, 80, 16, 256),
+            GraphShapeKey {
+                b: 64,
+                k_blk: 16,
+                t_verify: 256,
+            }
+        );
+        let b80_sparse = select_active_bucket(65, 80, 16, 256);
+        assert!(b80_sparse.b >= 65);
+        assert_eq!(
+            b80_sparse,
+            GraphShapeKey {
+                b: 80,
+                k_blk: 16,
+                t_verify: 256,
+            }
+        );
+        assert!(b80_sparse.uses_dspark(true, 80));
     }
 
     #[test]
@@ -4146,5 +5201,85 @@ mod tests {
         reset_all_slot_sampling_in(&mut sampling, &mut history);
         assert!(sampling.iter().all(|p| p.is_greedy()));
         assert!(history.iter().all(|h| h.is_empty()));
+    }
+
+    #[test]
+    fn gpu_sampling_eligibility_and_env_toggle() {
+        // Greedy -> false (uses zero-overhead GPU argmax fast path).
+        let greedy = SamplingParams::default();
+        assert!(!can_use_gpu_sampling(&greedy));
+
+        // temperature > 0 -> true.
+        let temp_only = SamplingParams {
+            temperature: 0.7,
+            ..SamplingParams::default()
+        };
+        assert!(can_use_gpu_sampling(&temp_only));
+
+        // temperature > 0 + top_p -> true.
+        let with_top_p = SamplingParams {
+            temperature: 0.8,
+            top_p: 0.9,
+            ..SamplingParams::default()
+        };
+        assert!(can_use_gpu_sampling(&with_top_p));
+
+        // temperature > 0 + min_p -> true.
+        let with_min_p = SamplingParams {
+            temperature: 0.8,
+            min_p: 0.05,
+            ..SamplingParams::default()
+        };
+        assert!(can_use_gpu_sampling(&with_min_p));
+
+        // temperature > 0 + top_p + min_p -> true.
+        let with_both = SamplingParams {
+            temperature: 0.9,
+            top_p: 0.95,
+            min_p: 0.02,
+            ..SamplingParams::default()
+        };
+        assert!(can_use_gpu_sampling(&with_both));
+
+        // temperature > 0 + top_k > 0 -> false (CPU fallback).
+        let with_top_k = SamplingParams {
+            temperature: 0.8,
+            top_k: 40,
+            ..SamplingParams::default()
+        };
+        assert!(!can_use_gpu_sampling(&with_top_k));
+
+        // temperature > 0 + any penalty -> false (CPU fallback).
+        let with_rep = SamplingParams {
+            temperature: 0.8,
+            repetition_penalty: 1.15,
+            ..SamplingParams::default()
+        };
+        assert!(!can_use_gpu_sampling(&with_rep));
+
+        let with_pres = SamplingParams {
+            temperature: 0.8,
+            presence_penalty: 0.4,
+            ..SamplingParams::default()
+        };
+        assert!(!can_use_gpu_sampling(&with_pres));
+
+        let with_freq = SamplingParams {
+            temperature: 0.8,
+            frequency_penalty: 0.25,
+            ..SamplingParams::default()
+        };
+        assert!(!can_use_gpu_sampling(&with_freq));
+
+        // MUSE_GPU_SAMPLING env toggle: defaults ON, opt-out with 0 / false / off / no.
+        assert!(gpu_sampling_enabled_from_val(None));
+        assert!(gpu_sampling_enabled_from_val(Some("1")));
+        assert!(gpu_sampling_enabled_from_val(Some("true")));
+        assert!(gpu_sampling_enabled_from_val(Some("yes")));
+        assert!(!gpu_sampling_enabled_from_val(Some("0")));
+        assert!(!gpu_sampling_enabled_from_val(Some(" 0 ")));
+        assert!(!gpu_sampling_enabled_from_val(Some("false")));
+        assert!(!gpu_sampling_enabled_from_val(Some("OFF")));
+        assert!(!gpu_sampling_enabled_from_val(Some("no")));
     }
 }

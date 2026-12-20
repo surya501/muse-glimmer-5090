@@ -195,13 +195,13 @@ This repo focuses on raw Blackwell CUDA kernel performance for a single model â€
 ### 2. Decoding & Sampling
 - [x] **Greedy Speculative Decoding**: Fixed-K and DSpark confidence-gated ragged verification (`K=1 == K=16` bit-identical greedy equivalence).
 - [x] **Live Non-Greedy Sampling**: `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`, and `seed` via exact distribution-preserving Leviathan-Chen speculative rejection sampling (zero overhead on greedy `temperature == 0` fast path).
-- [ ] **GPU-Side Logit Warping & Sampling Kernel**: Move top-p/top-k/temperature sampling on-device to eliminate D2H logit copies for high-concurrency non-greedy batches.
+- [x] **GPU-Side Logit Warping & Sampling Kernel**: Exact on-GPU `temperature` / `top_p` / `min_p` Leviathan-Chen rejection sampling (`dflash2_sample_verify_row_bf16`, `12 B/row` D2H instead of `404 KB/row`, **+56.7%** faster non-greedy decode; automatic CPU fallback for `top_k` / penalties).
 - [ ] **Grammar-Constrained Decoding (CFG / JSON-Schema Logit Masking)**: Hard token-level logit masking during decode for guaranteed schema/regex adherence.
 
 ### 3. Serving, Scheduling & Memory
 - [x] **OpenAI-Compatible HTTP/SSE Server & Observability**: `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/health`, Prometheus `/metrics`, live multi-user DSpark slot recycling, cancellation guards, and `X-Muse-Timings`.
 - [ ] **Chunked Prefill**: Interleave long prompt prefills with active decodes so long prompts do not stall in-flight users.
-- [ ] **Multi-Bucket Active-User CUDA Graphs**: Automatically dispatch smaller `B=1/2/4` graphs when fewer users are active inside a high-concurrency server instead of padding empty slots in a fixed-`B` graph.
+- [x] **Multi-Bucket Active-User CUDA Graphs**: 16-bucket `GraphCache` automatically dispatches smaller `B=1/2/4/...` graphs when fewer users are active on a multi-user server (**+11%** faster solo-user latency on a `B=8` server).
 - [ ] **Paged KV Cache & Prefix Caching (RadixAttention)**: Replace fixed per-user KV buffers with a paged KV allocator and prefix-tree reuse across shared system prompts and multi-turn chats.
 
 ### 4. Chat, Tooling & Multimodal

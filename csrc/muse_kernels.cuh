@@ -3938,3 +3938,336 @@ extern "C" __global__ __launch_bounds__(256, 2) void dflash2_noncausal_gqa_attn_
       __nv_cvt_float2_to_fp4x2(make_float2(y2 * inv_s, y3 * inv_s), __NV_E2M1, cudaRoundNearest)) & 0xFFu;
   *dst_fp4_u16 = static_cast<uint16_t>(p0 | (p1 << 8));
 }
+
+// ============================================================================
+// GPU-Side Non-Greedy Speculative Sampling / Verification Kernel (BF16 Logits)
+// Exact Leviathan-Chen acceptance & residual sampling over temperature, min_p,
+// and top_p (14-iter L2-cached binary search); sets out_fallback=1 if top_k>0.
+// Grid: (num_rows, 1, 1), Block: (256, 1, 1) (8 warps per block).
+// Zero spills, zero divergent __syncthreads(), zero SMEM WAR hazards.
+// ============================================================================
+extern "C" __global__ void dflash2_sample_verify_row_bf16(
+    const __nv_bfloat16* __restrict__ logits,
+    const int* __restrict__ draft_ids,
+    const float* __restrict__ u_accept,
+    const float* __restrict__ u_sample,
+    const float* __restrict__ inv_temp,
+    const float* __restrict__ min_p_arr,
+    const float* __restrict__ top_p_arr,
+    const int* __restrict__ top_k_arr,
+    int* __restrict__ out_accepted,
+    int* __restrict__ out_token,
+    int* __restrict__ out_fallback,
+    int vocab_size) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+
+  // CTA-uniform check: CPU handles top_k > 0 (and invalid vocab_size).
+  const int top_k = top_k_arr[row];
+  if (top_k > 0 || vocab_size <= 0) {
+    if (tid == 0) {
+      out_accepted[row] = 0;
+      out_token[row] = 0;
+      out_fallback[row] = 1;
+    }
+    return;
+  }
+
+  const float inv_t = inv_temp[row];
+  const float min_p = min_p_arr[row];
+  const float top_p = top_p_arr[row];
+  const int draft_id = draft_ids[row];
+  const float u_acc = u_accept[row];
+  const float u_smp = u_sample[row];
+  const __nv_bfloat16* row_logits = logits + (size_t)row * (size_t)vocab_size;
+
+  // Distinct static SMEM arrays per phase (1252 bytes total, zero WAR hazards).
+  __shared__ float s_p1_max[8];
+  __shared__ float s_p1_sum[8];
+  __shared__ float s_row_max;
+  __shared__ float s_row_sum;
+
+  __shared__ float s_bs_sum[8];
+  __shared__ float s_bs_total;
+
+  __shared__ float s_filt_sum[8];
+  __shared__ float s_norm_sum;
+  __shared__ float s_target_mass;
+  __shared__ int s_early_done;
+
+  __shared__ float s_warp_mass[8];
+  __shared__ int s_warp_last[8];
+  __shared__ float s_chunk_mass;
+  __shared__ int s_last_valid_tok;
+  __shared__ float s_chunk_w[256];
+
+  // --------------------------------------------------------------------------
+  // Pass 1: Online safe-softmax for exact (row_max, row_sum)
+  // --------------------------------------------------------------------------
+  float t_max = -1e30f;
+  float t_sum = 0.0f;
+  for (int i = tid; i < vocab_size; i += 256) {
+    const float x = __bfloat162float(row_logits[i]) * inv_t;
+    if (t_sum <= 0.0f) {
+      t_max = x;
+      t_sum = 1.0f;
+    } else if (x > t_max) {
+      t_sum = t_sum * __expf(t_max - x) + 1.0f;
+      t_max = x;
+    } else {
+      t_sum += __expf(x - t_max);
+    }
+  }
+
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float om = __shfl_down_sync(0xFFFFFFFFu, t_max, off);
+    const float os = __shfl_down_sync(0xFFFFFFFFu, t_sum, off);
+    if (os > 0.0f) {
+      if (t_sum <= 0.0f) {
+        t_max = om;
+        t_sum = os;
+      } else if (om > t_max) {
+        t_sum = t_sum * __expf(t_max - om) + os;
+        t_max = om;
+      } else {
+        t_sum += os * __expf(om - t_max);
+      }
+    }
+  }
+
+  if (lane == 0) {
+    s_p1_max[wid] = t_max;
+    s_p1_sum[wid] = t_sum;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    float g_max = -1e30f;
+    float g_sum = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      const float wm = s_p1_max[w];
+      const float ws = s_p1_sum[w];
+      if (ws > 0.0f) {
+        if (g_sum <= 0.0f) {
+          g_max = wm;
+          g_sum = ws;
+        } else if (wm > g_max) {
+          g_sum = g_sum * __expf(g_max - wm) + ws;
+          g_max = wm;
+        } else {
+          g_sum += ws * __expf(wm - g_max);
+        }
+      }
+    }
+    s_row_max = g_max;
+    s_row_sum = g_sum;
+  }
+  __syncthreads();
+
+  const float row_max = s_row_max;
+  const float row_sum = s_row_sum;
+
+  // --------------------------------------------------------------------------
+  // Support Filtering: top_p (14-iter binary search) and/or min_p (exact)
+  // Both conditions are CTA-uniform.
+  // --------------------------------------------------------------------------
+  float thresh_logit = -1e38f;
+  const float min_p_w = (min_p > 0.0f) ? fminf(min_p, 1.0f) : 0.0f;
+
+  if (top_p < 1.0f) {
+    float lo = row_max - 20.0f;
+    float hi = row_max;
+    const float target_top_p_mass = top_p * row_sum;
+    for (int iter = 0; iter < 14; ++iter) {
+      const float mid = 0.5f * (lo + hi);
+      float local_s = 0.0f;
+      for (int i = tid; i < vocab_size; i += 256) {
+        const float x = __bfloat162float(row_logits[i]) * inv_t;
+        if (x >= mid) {
+          local_s += __expf(x - row_max);
+        }
+      }
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        local_s += __shfl_down_sync(0xFFFFFFFFu, local_s, off);
+      }
+      if (lane == 0) {
+        s_bs_sum[wid] = local_s;
+      }
+      __syncthreads();
+      if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+          tot += s_bs_sum[w];
+        }
+        s_bs_total = tot;
+      }
+      __syncthreads();
+      if (s_bs_total >= target_top_p_mass) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    thresh_logit = lo;
+  }
+
+  float norm_sum = row_sum;
+  if (top_p < 1.0f || min_p > 0.0f) {
+    float local_ns = 0.0f;
+    for (int i = tid; i < vocab_size; i += 256) {
+      const float x = __bfloat162float(row_logits[i]) * inv_t;
+      if (x >= thresh_logit) {
+        const float ew = __expf(x - row_max);
+        if (ew >= min_p_w) {
+          local_ns += ew;
+        }
+      }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      local_ns += __shfl_down_sync(0xFFFFFFFFu, local_ns, off);
+    }
+    if (lane == 0) {
+      s_filt_sum[wid] = local_ns;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      float tot = 0.0f;
+      #pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        tot += s_filt_sum[w];
+      }
+      s_norm_sum = tot;
+    }
+    __syncthreads();
+    norm_sum = s_norm_sum;
+  }
+
+  // --------------------------------------------------------------------------
+  // Exact Leviathan-Chen Draft Acceptance Check
+  // --------------------------------------------------------------------------
+  if (tid == 0) {
+    float exp_draft = 0.0f;
+    if (draft_id >= 0 && draft_id < vocab_size) {
+      const float xd = __bfloat162float(row_logits[draft_id]) * inv_t;
+      if (xd >= thresh_logit) {
+        const float wd = __expf(xd - row_max);
+        if (wd >= min_p_w) {
+          exp_draft = wd;
+        }
+      }
+    }
+    const float p_draft = (norm_sum > 0.0f) ? (exp_draft / norm_sum) : 0.0f;
+    if (draft_id >= 0 && draft_id < vocab_size && u_acc < p_draft) {
+      out_accepted[row] = 1;
+      out_token[row] = draft_id;
+      out_fallback[row] = 0;
+      s_early_done = 1;
+      s_target_mass = 0.0f;
+    } else {
+      const float resid_mass = norm_sum - exp_draft;
+      if (resid_mass <= 0.0f) {
+        out_accepted[row] = (draft_id >= 0 && draft_id < vocab_size) ? 1 : 0;
+        out_token[row] = (draft_id >= 0 && draft_id < vocab_size) ? draft_id : 0;
+        out_fallback[row] = 0;
+        s_early_done = 1;
+        s_target_mass = 0.0f;
+      } else {
+        s_early_done = 0;
+        s_target_mass = u_smp * resid_mass;
+      }
+    }
+    s_last_valid_tok = 0;
+  }
+  __syncthreads();
+
+  if (s_early_done != 0) {
+    return;  // CTA-uniform early exit on accepted draft!
+  }
+  const float target_mass = s_target_mass;
+
+  // --------------------------------------------------------------------------
+  // Pass 2: Exact Residual Sampling across full vocab S \ {draft_id}
+  // --------------------------------------------------------------------------
+  float cum_mass = 0.0f;
+  for (int base = 0; base < vocab_size; base += 256) {
+    const int idx = base + tid;
+    float w = 0.0f;
+    if (idx < vocab_size && idx != draft_id) {
+      const float x = __bfloat162float(row_logits[idx]) * inv_t;
+      if (x >= thresh_logit) {
+        const float ew = __expf(x - row_max);
+        if (ew >= min_p_w) {
+          w = ew;
+        }
+      }
+    }
+
+    float warp_sum = w;
+    int warp_last = (w > 0.0f) ? idx : -1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      warp_sum += __shfl_down_sync(0xFFFFFFFFu, warp_sum, off);
+      const int ol = __shfl_down_sync(0xFFFFFFFFu, warp_last, off);
+      if (ol > warp_last) {
+        warp_last = ol;
+      }
+    }
+    if (lane == 0) {
+      s_warp_mass[wid] = warp_sum;
+      s_warp_last[wid] = warp_last;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+      float cm = 0.0f;
+      #pragma unroll
+      for (int ww = 0; ww < 8; ++ww) {
+        cm += s_warp_mass[ww];
+        if (s_warp_last[ww] >= 0) {
+          s_last_valid_tok = s_warp_last[ww];
+        }
+      }
+      s_chunk_mass = cm;
+    }
+    __syncthreads();
+
+    const float chunk_mass = s_chunk_mass;
+    if (chunk_mass > 0.0f && (cum_mass + chunk_mass >= target_mass)) {
+      s_chunk_w[tid] = w;
+      __syncthreads();
+      if (tid == 0) {
+        float running = cum_mass;
+        int chosen = s_last_valid_tok;
+        for (int j = 0; j < 256; ++j) {
+          const float wj = s_chunk_w[j];
+          if (wj > 0.0f) {
+            running += wj;
+            if (running >= target_mass) {
+              chosen = base + j;
+              break;
+            }
+          }
+        }
+        out_accepted[row] = 0;
+        out_token[row] = chosen;
+        out_fallback[row] = 0;
+      }
+      return;  // CTA-uniform exit once target chunk is sampled!
+    }
+    cum_mass += chunk_mass;
+  }
+
+  // FP32 rounding fallback if u_sample is extremely close to 1.0f.
+  if (tid == 0) {
+    out_accepted[row] = 0;
+    out_token[row] = s_last_valid_tok;
+    out_fallback[row] = 0;
+  }
+}
