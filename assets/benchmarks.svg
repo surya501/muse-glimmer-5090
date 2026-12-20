@@ -50,39 +50,39 @@
   </g>
 
   <!-- Row 1: C=1 -->
-  <text x="24" y="100" class="mono label">C=1</text>
-  <text x="24" y="112" class="mono sub">chat code</text>
+  <text x="24" y="100" class="sans label">1 user</text>
+  <text x="24" y="112" class="sans sub">chat code</text>
   <rect x="82" y="89" width="18.7" height="20" rx="3" fill="url(#barBlue)"/>
   <text x="108" y="99" class="mono val">515 tok/s</text>
   <text x="108" y="111" class="mono sub">peak 736 · 1K raw: 255</text>
 
   <!-- Row 2: C=4 -->
-  <text x="24" y="136" class="mono label">C=4</text>
-  <text x="24" y="148" class="mono sub">K=16</text>
+  <text x="24" y="136" class="sans label">4 users</text>
+  <text x="24" y="148" class="sans sub">parallel</text>
   <rect x="82" y="125" width="22.5" height="20" rx="3" fill="url(#barBlue)"/>
   <text x="112" y="135" class="mono val">619 tok/s</text>
-  <text x="112" y="147" class="mono sub">155/s per stream</text>
+  <text x="112" y="147" class="mono sub">155/s per user</text>
 
   <!-- Row 3: C=8 -->
-  <text x="24" y="172" class="mono label">C=8</text>
-  <text x="24" y="184" class="mono sub">K=16 T=64</text>
+  <text x="24" y="172" class="sans label">8 users</text>
+  <text x="24" y="184" class="sans sub">DSpark</text>
   <rect x="82" y="161" width="65.9" height="20" rx="3" fill="url(#barBlue)"/>
   <text x="155" y="171" class="mono val">1,819 tok/s</text>
-  <text x="155" y="183" class="mono sub">227/s per stream</text>
+  <text x="155" y="183" class="mono sub">227/s per user</text>
 
   <!-- Row 4: C=16 -->
-  <text x="24" y="208" class="mono label">C=16</text>
-  <text x="24" y="220" class="mono sub">K=16 T=128</text>
+  <text x="24" y="208" class="sans label">16 users</text>
+  <text x="24" y="220" class="sans sub">DSpark</text>
   <rect x="82" y="197" width="97.3" height="20" rx="3" fill="url(#barBlue)"/>
   <text x="187" y="207" class="mono val">2,685 tok/s</text>
-  <text x="187" y="219" class="mono sub">168/s per stream</text>
+  <text x="187" y="219" class="mono sub">168/s per user</text>
 
   <!-- Row 5: B=80 -->
-  <text x="24" y="244" class="mono label">B=80</text>
-  <text x="24" y="256" class="mono sub">DSpark</text>
+  <text x="24" y="244" class="sans label">80 users</text>
+  <text x="24" y="256" class="sans sub">DSpark</text>
   <rect x="82" y="233" width="231.2" height="20" rx="3" fill="url(#barGreen)"/>
   <text x="320" y="243" class="mono val-peak">6,378 tok/s</text>
-  <text x="320" y="255" class="mono sub">80/s per stream</text>
+  <text x="320" y="255" class="mono sub">80/s per user</text>
 
   <!-- Decode X-axis ticks -->
   <text x="82" y="276" text-anchor="middle" class="mono tick">0</text>
