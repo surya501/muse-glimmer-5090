@@ -49,9 +49,9 @@
   <!-- Row 1: B=1 -->
   <text x="24" y="108" class="mono label">B=1</text>
   <text x="24" y="121" class="mono sub">K=16 T=16</text>
-  <rect x="104" y="96" width="10.2" height="22" rx="3" fill="url(#barBlue)"/>
-  <text x="122" y="106" class="mono val">241 tok/s</text>
-  <text x="122" y="119" class="mono sub">241/s per stream (peak 445)</text>
+  <rect x="104" y="96" width="10.8" height="22" rx="3" fill="url(#barBlue)"/>
+  <text x="122" y="106" class="mono val">255 tok/s</text>
+  <text x="122" y="119" class="mono sub">1K code (chat: 515 avg / 736 peak)</text>
 
   <!-- Row 2: B=8 -->
   <text x="24" y="150" class="mono label">B=8</text>
@@ -89,7 +89,7 @@
   <!-- Telemetry Row 1 -->
   <text x="536" y="102" class="sans metric-key">Verify Latency (B=1)</text>
   <text x="816" y="102" text-anchor="end" class="mono metric-val">13.0 ms</text>
-  <text x="536" y="116" class="mono sub">0.23 ms batched ctx KV update</text>
+  <text x="536" y="116" class="mono sub">2.0 ms fused draft · 0.15 ms ctx KV</text>
   <line x1="536" y1="125" x2="816" y2="125" stroke="#161b22" stroke-width="1"/>
 
   <!-- Telemetry Row 2 -->
@@ -113,10 +113,10 @@
   <!-- Telemetry Row 5 -->
   <text x="536" y="262" class="sans metric-key">Code &amp; JSON Suite</text>
   <text x="816" y="262" text-anchor="end" class="mono metric-ok">12 / 12</text>
-  <text x="536" y="276" class="mono sub">25/28 functional · 237–427 tok/s live</text>
+  <text x="536" y="276" class="mono sub">515 avg / 736 peak (Code) · 453 avg (JSON)</text>
 
   <!-- Footer -->
   <line x1="24" y1="292" x2="816" y2="292" stroke="#21262d" stroke-width="1"/>
-  <text x="24" y="313" class="mono foot">Prefill (B=1, BF16 KV): pp512 11,674 tok/s · pp1024 9,930 tok/s · pp2048 7,189 tok/s</text>
-  <text x="816" y="313" text-anchor="end" class="mono foot">DSpark B=80: 85.4% eff</text>
+  <text x="24" y="313" class="mono foot">BF16 FA2 Prefill: pp2048 16,101 · pp8192 15,743 · pp16384 14,522 tok/s</text>
+  <text x="816" y="313" text-anchor="end" class="mono foot">256K lossless BF16 KV · DSpark 86.0% eff</text>
 </svg>
