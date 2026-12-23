@@ -7,7 +7,7 @@
 
 High-performance **NVIDIA Blackwell (`sm_120a` / `sm_121a`) CUDA kernels** and **DSpark** speculative decoding for Meta's **[Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)** paired with its **[DFlash-2 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)** on a single **RTX 5090** (or **DGX Spark GB10**).
 
-- **4.0 MB standalone binary, zero `nvcc` required:** Precompiled Blackwell PTX (`sm_120a` + `sm_121a`) is embedded directly in the binary — no Python, no PyTorch, and no CUDA Toolkit required to build or run.
+- **4.0 MB standalone binary, zero `nvcc` / `hipcc` required:** Precompiled Blackwell PTX (`sm_120a` + `sm_121a`) and an experimental **18 KB** AMD RDNA 4 (`gfx1201`) HSACO kernel bundle for **AMD Radeon AI PRO R9700 (32 GB)** (loaded dynamically via `dlopen("libamdhip64.so")`) are embedded directly in the binary — no Python, no PyTorch, and no GPU toolkit required to build or run.
 - **Fast direct safetensors loading:** Streams Meta's raw Hugging Face `.safetensors` (`16.37 GiB` Target + Draft) straight to GPU with zero offline conversion (**0.99 s** warm page cache at `18.3 GB/s`; NVMe-bound on cold boot).
 - **5,381–6,378 tok/s aggregate at `B=80`** (via DSpark confidence-gated ragged verification), **255.0 tok/s** single-user code (`1024 tok`, `MeanAcc 3.88`), **514.9 tok/s avg (`736.3 tok/s` peak)** on chat-templated code, and **15,743 tok/s** lossless BF16 FlashAttention-2 prefill at `pp8192` on RTX 5090.
 
@@ -28,7 +28,7 @@ All 23 custom-fused **`sm_120a` CUDA kernels** live in [`csrc/muse_kernels.cuh`]
 - **Hybrid Lossless `W4A16_NVFP4` & ModelOpt Static Input Scales**: Low-batch `M <= 32` runs route `self_attn.o_proj` through a lossless BF16-activation `W4A16_NVFP4` split-K kernel (default on, configurable via `MUSE_W4A16_MASK`), while `M > 32` stays on `cuBLASLt` `W4A4` with ModelOpt static `input_scale` applied across all 156 Target MLP layers and fused `SwiGLU + NVFP4 Quant` / 13-warp `Post-Norm + Residual + Pre-Norm + NVFP4 Quant` megakernels.
 - **Lossless BF16 Tensor Core FlashAttention-2 Prefill & 8-Warp Cooperative Decode GQA**: Prefill uses BF16 Tensor Core FlashAttention-2 (**16,101 tok/s** at `pp2048` — `2.1×` faster — and **15,743 tok/s** at `pp8192`, **14,522 tok/s** at `pp16384` in 100% lossless BF16), while decode splits KV positions across 8 warps/CTA (`256` threads) with `uint2` wide loads + single-cycle `exp2f` online softmax.
 - **DSpark Confidence-Gated Ragged Verification**: Packs variable-length high-survival draft prefixes into a static `T = 256` NVFP4 GEMM budget (**85.4%** verify efficiency at `B = 80`) and scatters accepted tokens back into draft KV caches in `0.23 ms`.
-- **Zero-`nvcc` Host Binary**: A thin Rust launcher (`4.0 MB`) embeds the LZMA2-compressed `sm_120a` + `sm_121a` PTX (`kernels/muse_sm120a.ptx.xz`, **30.8 KB**) and `dlopen`s CUDA/cuBLAS/cuBLASLt at runtime. Target (`14.59 GiB`) + Draft (`1.78 GiB`) require `>= 30 GiB` memory (**RTX 5090** or **DGX Spark GB10**).
+- **Zero-`nvcc` Host Binary**: A thin Rust launcher (`4.0 MB`) embeds the LZMA2-compressed `sm_120a` + `sm_121a` PTX (`kernels/muse_sm120a.ptx.xz`, **30.8 KB**) plus an experimental `gfx1201` HSACO bundle (`kernels/muse_gfx1201.hsaco.xz`, **18 KB**) for **AMD Radeon AI PRO R9700 (32 GB)** and `dlopen`s CUDA/cuBLAS/cuBLASLt (or `libamdhip64.so` on ROCm) at runtime. Target (`14.59 GiB`) + Draft (`1.78 GiB`) require `>= 30 GiB` memory (**RTX 5090**, **DGX Spark GB10**, or **Radeon AI PRO R9700**).
 
 ## Live RTX 5090 Benchmarks
 
@@ -111,6 +111,31 @@ Both `sm_120a` (RTX 5090) and `sm_121a` (DGX Spark GB10) PTX modules are embedde
 
 DGX Spark's 128 GB unified memory leaves substantial headroom for larger `--cache-cap` lossless BF16 KV caches *(note: DGX Spark `sm_121a` support has not yet been benchmarked on physical GB10 hardware)*.
 
+### AMD Radeon AI PRO R9700 (`gfx1201`, Experimental)
+
+![AMD Radeon AI PRO R9700 Kernel Benchmarks](assets/benchmarks_amd_r9700.svg)
+
+The same standalone binary embeds **18 KB** of LZMA2-compressed `gfx1201` HSACO kernels ([`csrc/muse_kernels_gfx1201.hip`](csrc/muse_kernels_gfx1201.hip)) and loads `libamdhip64.so` dynamically via `dlopen` (zero link-time ROCm dependency; use `--backend <auto|cuda|rocm>` to control backend selection).
+
+Verified on physical **AMD Radeon AI PRO R9700 (32 GB GDDR6, `608.9 GB/s` measured peak bandwidth, RDNA 4 Wave32)**:
+
+| Kernel | Hardware Result (R9700 `gfx1201`) |
+|---|---|
+| Zero-LDS Swizzled W4A16 `v_wmma` GEMM (`mlp_down_swiz`, `SK=16`) | **474.4 GB/s** (**77.9%** of measured `608.9 GB/s` GDDR6) |
+| Lossless BF16 Causal GQA Gated FlashAttention-2 (`S=2048..8192`) | **68.8–81.7 TFLOP/s** |
+| GPU Non-Greedy Speculative Sampling (`16 rows, V=202048, T=0.8, top_p=0.9`) | **233.6 us/round** (deterministic, `0` fallback) |
+| HIP Graph Capture & Replay | **Bitwise-exact** match with eager launch |
+
+Run the live verification and benchmark suite on any R9700 host with ROCm installed (optionally overriding the embedded bundle via `--hsaco` or `MUSE_HSACO_PATH`):
+
+```bash
+./target/release/muse-glimmer-5090 rocm-bench
+# Optional: select device or test a custom compiled .hsaco / .hsaco.xz
+./target/release/muse-glimmer-5090 rocm-bench --device 0 --hsaco /path/to/muse_gfx1201.hsaco
+```
+
+*(Full end-to-end 30B `run`/`bench`/`serve` inference on ROCm is in progress; passing `--backend rocm` or running on a ROCm-only host directs you to `rocm-bench`.)*
+
 ### 4. Single-Stream Generation (`run`)
 
 ```bash
@@ -190,6 +215,8 @@ This repo focuses on raw Blackwell CUDA kernel performance for a single model �
 - [x] **Dual Embedded Blackwell PTX**: `sm_120a` (RTX 5090) and `sm_121a` (DGX Spark) embedded as compressed PTX (`~4.0 MB` static binary, zero `nvcc`).
 - [x] **Lossless BF16 FlashAttention-2 Prefill & SWA-2048 Ring KV**: `16,101 tok/s` at 2K, `14,522 tok/s` at 16K, and `256K` lossless BF16 context on 32 GB (`5.5×` less KV VRAM/token).
 - [x] **Hybrid Precision & Launch Optimization**: ModelOpt static `input_scale` on all 156 Target MLPs, lossless `W4A16_NVFP4` on `self_attn.o_proj`, exact `hidden_states[id+1]` 5-layer taps, 5 fused Draft kernels, L2 cache persistence, shape-keyed RAII CUDA Graphs, and disk-backed `cuBLASLt` plan cache.
+- [x] **AMD R9700 (`gfx1201`) Core Kernel Suite & `GpuBackend` / `rocm_ffi`**: Zero-LDS swizzled W4A16 `v_wmma` GEMM (`474.4 GB/s`), lossless BF16 FA2 (`68.8–81.7 TFLOP/s`), GPU sampling (`233.6 us`), HIP Graphs, and `18 KB` embedded `.hsaco.xz` (`muse-glimmer-5090 rocm-bench`).
+- [ ] **Full End-to-End ROCm 30B Inference Loop**: Port remaining auxiliary/Draft kernels and wire `engine.rs` through `GpuBackend` for full `run`/`bench`/`serve` on R9700.
 - [ ] **Physical DGX Spark (`sm_121a`) Hardware Benchmark**: Measure and tune end-to-end throughput on physical GB10 hardware.
 
 ### 2. Decoding & Sampling

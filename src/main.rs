@@ -2,7 +2,9 @@ mod config;
 mod cublas_lt;
 mod cuda_ffi;
 mod engine;
+mod gpu_backend;
 mod kernels;
+mod rocm_ffi;
 mod sampling;
 mod server;
 mod tools;
@@ -12,6 +14,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use config::load_token_config;
 use engine::{Engine, EngineConfig, Init};
+use gpu_backend::{is_cuda_runtime_available, is_rocm_runtime_available, BackendKind};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -21,9 +24,13 @@ use tokenizers::Tokenizer;
 #[command(
     name = "muse-glimmer-5090",
     version,
-    about = "RTX 5090 (sm_120a) NVFP4 + DFlash-2 / DSpark speculative decoding engine for Meta Muse-Glimmer-1.5-30B-NVFP4"
+    about = "RTX 5090 (sm_120a) NVFP4 + DFlash-2 / DSpark speculative decoding engine for Meta Muse-Glimmer-1.5-30B-NVFP4 (with experimental AMD R9700 gfx1201 ROCm kernel suite)"
 )]
 struct Cli {
+    /// GPU backend selection: auto (CUDA first, then ROCm), cuda, or rocm
+    #[arg(long, global = true, default_value = "auto", value_name = "BACKEND")]
+    backend: String,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -142,6 +149,45 @@ enum Commands {
         #[arg(long, default_value = "muse-glimmer-1.5-30b-nvfp4")]
         model_id: String,
     },
+
+    /// Run live AMD ROCm (gfx1201 / Radeon AI PRO R9700) WMMA/FA2/sampling kernel verification & benchmark
+    RocmBench {
+        /// ROCm HIP device ordinal
+        #[arg(long, default_value_t = 0)]
+        device: i32,
+
+        /// Optional path to a custom .hsaco or .hsaco.xz file (overrides embedded gfx1201 kernel bundle)
+        #[arg(long)]
+        hsaco: Option<PathBuf>,
+    },
+}
+
+fn ensure_cuda_for_inference(preferred: BackendKind, subcommand: &str) -> Result<()> {
+    match preferred {
+        BackendKind::Cuda => Ok(()),
+        BackendKind::Rocm => {
+            bail!(
+                "AMD ROCm backend selected for `{subcommand}`, but full end-to-end 30B ROCm inference is still in progress.\n\
+                 To run the verified AMD R9700 (gfx1201) WMMA GEMM, lossless BF16 FlashAttention-2, GPU sampling, and HIP Graph kernel suite today, run:\n\
+                 \n  muse-glimmer-5090 rocm-bench"
+            );
+        }
+        BackendKind::Auto => {
+            if is_cuda_runtime_available() {
+                Ok(())
+            } else if is_rocm_runtime_available() {
+                bail!(
+                    "No NVIDIA CUDA driver (libcuda.so.1) detected; AMD ROCm HIP (libamdhip64.so) was found.\n\
+                     Full end-to-end 30B ROCm inference for `{subcommand}` is still in progress.\n\
+                     To run the verified AMD R9700 (gfx1201) WMMA GEMM, lossless BF16 FlashAttention-2, GPU sampling, and HIP Graph kernel suite today, run:\n\
+                     \n  muse-glimmer-5090 rocm-bench"
+                );
+            } else {
+                // Fall through to standard CUDA initialization for the usual diagnostic message.
+                Ok(())
+            }
+        }
+    }
 }
 
 fn load_tokenizer(target_dir: &Path) -> Result<Tokenizer> {
@@ -150,7 +196,11 @@ fn load_tokenizer(target_dir: &Path) -> Result<Tokenizer> {
         .map_err(|e| anyhow::anyhow!("Failed to load {}: {}", tok_path.display(), e))
 }
 
-fn load_prompts_file(path: &Path, target_dir: &Path, bos_token_id: Option<i32>) -> Result<Vec<Vec<i32>>> {
+fn load_prompts_file(
+    path: &Path,
+    target_dir: &Path,
+    bos_token_id: Option<i32>,
+) -> Result<Vec<Vec<i32>>> {
     let content = fs::read_to_string(path)
         .with_context(|| format!("Failed to read prompts file {}", path.display()))?;
     let mut prompts = Vec::new();
@@ -197,6 +247,7 @@ fn load_prompts_file(path: &Path, target_dir: &Path, bos_token_id: Option<i32>) 
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let backend_pref = BackendKind::parse(&cli.backend).map_err(anyhow::Error::msg)?;
 
     match cli.command {
         Commands::Run {
@@ -207,6 +258,8 @@ fn main() -> Result<()> {
             k_blk,
             cache_cap,
         } => {
+            ensure_cuda_for_inference(backend_pref, "run")?;
+
             let tok_cfg = load_token_config(&target)?;
             let tokenizer = load_tokenizer(&target)?;
 
@@ -296,6 +349,8 @@ fn main() -> Result<()> {
             cache_cap,
             json,
         } => {
+            ensure_cuda_for_inference(backend_pref, "bench")?;
+
             let tok_cfg = load_token_config(&target)?;
             let raw_prompts = load_prompts_file(&prompts, &target, tok_cfg.bos_token_id)?;
             let batch_prompts: Vec<Vec<i32>> = (0..batch_size)
@@ -368,6 +423,8 @@ fn main() -> Result<()> {
             default_max_tokens,
             model_id,
         } => {
+            ensure_cuda_for_inference(backend_pref, "serve")?;
+
             server::run_server(server::ServeOptions {
                 target,
                 draft,
@@ -381,6 +438,13 @@ fn main() -> Result<()> {
                 default_max_tokens,
                 model_id,
             })?;
+        }
+
+        Commands::RocmBench { device, hsaco } => {
+            if backend_pref == BackendKind::Cuda {
+                bail!("`rocm-bench` requires the AMD ROCm backend (omit `--backend cuda`)");
+            }
+            rocm_ffi::run_rocm_bench(device, hsaco.as_deref()).map_err(anyhow::Error::msg)?;
         }
     }
 
